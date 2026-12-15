@@ -249,6 +249,19 @@ All `/api/v1/*` endpoints (except `/api/v1/setup/status`, `/api/v1/setup`, `/api
 | `GET` | `/api/v1/nginx/logs` | Tail NGINX `error.log` |
 | `POST` | `/api/v1/nginx/validate` | Run `nginx -t` |
 | `POST` | `/api/v1/nginx/reload` | Send `SIGHUP` to NGINX master PID |
+| `GET` | `/api/v1/system/update/check` | Check latest GitHub Release & changelog |
+| `POST` | `/api/v1/system/update/apply` | Pull `origin/main`, rebuild `.so`, and restart service |
+| `GET` | `/api/v1/system/update/status` | Poll OTA update progress and build log |
+
+---
+
+## OTA Updates
+
+- **From Web Panel:** Open **RTMP Watchdog & Logs** → **Software Update (GitHub OTA)** to check for new GitHub releases, read the changelog, and click **Pull, Build & Update**.
+- **From CLI:**
+  ```bash
+  curl -sSL https://raw.githubusercontent.com/kubolive/nginx-rtmp-v2-kubo/main/update.sh | bash
+  ```
 
 ---
 

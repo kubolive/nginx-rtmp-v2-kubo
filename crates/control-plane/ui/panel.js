@@ -365,6 +365,72 @@ async function saveAcl() {
   loadAcl();
 }
 
+async function checkForUpdates(manual) {
+  try {
+    const res = await fetch('/api/v1/system/update/check');
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById('sb-ver').textContent = 'VER: v' + (d.current_version || '--');
+    const badge = document.getElementById('upd-badge');
+    const btn = document.getElementById('upd-apply-btn');
+    const pill = document.getElementById('nav-update-pill');
+    const banner = document.getElementById('update-banner');
+    const box = document.getElementById('upd-changelog');
+    if (d.update_available) {
+      badge.textContent = 'NEW: v' + d.latest_version;
+      badge.className = 'badge warn';
+      btn.style.display = 'inline-block';
+      pill.style.display = 'inline-block';
+      banner.style.display = 'inline-block';
+      banner.innerHTML = '<i class="fa-solid fa-cloud-arrow-down"></i> Update v' + d.latest_version;
+      box.textContent = 'Current: v' + d.current_version + ' -> Latest: v' + d.latest_version + '\n' + (d.release_url ? d.release_url + '\n\n' : '\n') + (d.changelog || '');
+      if (manual) showToast('Update available: v' + d.latest_version);
+    } else if (d.error) {
+      badge.textContent = 'v' + (d.current_version || '--');
+      badge.className = 'badge';
+      if (manual) box.textContent = 'Update check error: ' + d.error;
+    } else {
+      badge.textContent = 'UP TO DATE (v' + (d.latest_version || d.current_version) + ')';
+      badge.className = 'badge ok';
+      btn.style.display = 'none';
+      pill.style.display = 'none';
+      banner.style.display = 'none';
+      box.textContent = 'Up to date (v' + (d.current_version || '--') + ')\n\n' + (d.changelog || '');
+      if (manual) showToast('Already on latest version');
+    }
+  } catch (_) {}
+}
+
+async function applyOtaUpdate() {
+  if (!confirm('Pull latest code from GitHub, compile release binary, and restart nginx-rtmp?')) return;
+  const btn = document.getElementById('upd-apply-btn');
+  const box = document.getElementById('upd-changelog');
+  btn.disabled = true;
+  box.textContent = 'Starting OTA update...\n';
+  await fetch('/api/v1/system/update/apply', { method: 'POST' });
+  const timer = setInterval(async () => {
+    try {
+      const r = await _fetch('/api/v1/system/update/status');
+      if (!r.ok) return;
+      const st = await r.json();
+      if (st.log) box.textContent = st.log;
+      if (st.status === 'done') {
+        clearInterval(timer);
+        showToast('Update complete! Reloading...');
+        setTimeout(() => location.reload(), 4000);
+      } else if (st.status === 'error') {
+        clearInterval(timer);
+        btn.disabled = false;
+        showToast('OTA update failed — check log');
+      }
+    } catch (_) {
+      clearInterval(timer);
+      box.textContent += '\nService restarting... reloading in 5s';
+      setTimeout(() => location.reload(), 5000);
+    }
+  }, 2000);
+}
+
 async function nginxAction(action) {
   const res = await fetch(`/api/v1/nginx/${action}`, { method: 'POST' });
   const txt = await res.text();
@@ -546,6 +612,7 @@ async function boot() {
   loadTokenConfig();
   loadRtmpConfig();
   loadAcl();
+  checkForUpdates(false);
   connectSse();
   loadLogs();
   setInterval(loadLogs, 5000);

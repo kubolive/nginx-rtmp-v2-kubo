@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub const PANEL_HTML: &str = include_str!("../ui/panel.html");
 pub const PANEL_CSS: &str = include_str!("../ui/panel.css");
 pub const PANEL_JS: &str = include_str!("../ui/panel.js");
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_REPO: &str = "kubolive/nginx-rtmp-v2-kubo";
 
 #[derive(Deserialize)]
 struct AccountRequest {
@@ -386,6 +388,43 @@ pub async fn handle_http_conn(
     if method == "POST" && path == "/api/v1/nginx/reload" {
         let msg = trigger_nginx_reload(&state);
         return send_cors_response(&mut writer, &cors_hdr, "200 OK", "text/plain", msg.as_bytes()).await;
+    }
+
+    if method == "GET" && path == "/api/v1/system/update/check" {
+        let res = check_github_release().await;
+        let json = serde_json::to_vec(&res).unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
+    }
+
+    if method == "GET" && path == "/api/v1/system/update/status" {
+        let log_path = state.nginx_cfg.data_dir.join("update.log");
+        let log = tail_file_lines(&log_path, 80).unwrap_or_default();
+        let status = if log.contains("[UPDATE_DONE]") {
+            "done"
+        } else if log.contains("[UPDATE_FAILED]") {
+            "error"
+        } else if !log.is_empty() {
+            "running"
+        } else {
+            "idle"
+        };
+        let json = serde_json::to_vec(&serde_json::json!({
+            "current_version": CURRENT_VERSION,
+            "status": status,
+            "log": log,
+        }))
+        .unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
+    }
+
+    if method == "POST" && path == "/api/v1/system/update/apply" {
+        let log_path = state.nginx_cfg.data_dir.join("update.log");
+        let _ = std::fs::create_dir_all(&state.nginx_cfg.data_dir);
+        let _ = std::fs::write(&log_path, "[nginx-rtmp-rs] Starting OTA update from GitHub...\n");
+        tokio::spawn(async move {
+            run_ota_update(log_path).await;
+        });
+        return send_cors_response(&mut writer, &cors_hdr, "202 Accepted", "application/json", b"{\"started\":true}").await;
     }
 
     // 3b. AES-128 DRM Control APIs
@@ -986,6 +1025,90 @@ async fn build_overview(state: &ControlPlaneState) -> StatsOverview {
         master_pid: state.read_master_pid(),
         streams,
     }
+}
+
+fn parse_semver(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches('v').split('-').next().unwrap_or("0");
+    let mut it = clean.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+async fn check_github_release() -> serde_json::Value {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let out = tokio::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "8", "-H", "User-Agent: nginx-rtmp-v2-kubo", &url])
+        .output()
+        .await;
+    match out {
+        Ok(o) if o.status.success() => {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+                let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+                let latest = tag.trim_start_matches('v').to_string();
+                let available = !latest.is_empty() && parse_semver(&latest) > parse_semver(CURRENT_VERSION);
+                return serde_json::json!({
+                    "current_version": CURRENT_VERSION,
+                    "latest_version": latest,
+                    "tag": tag,
+                    "update_available": available,
+                    "changelog": v["body"].as_str().unwrap_or("No release notes."),
+                    "release_url": v["html_url"].as_str().unwrap_or(""),
+                    "published_at": v["published_at"].as_str().unwrap_or(""),
+                });
+            }
+            serde_json::json!({ "current_version": CURRENT_VERSION, "update_available": false, "error": "Invalid GitHub JSON" })
+        }
+        Ok(o) => serde_json::json!({
+            "current_version": CURRENT_VERSION,
+            "update_available": false,
+            "error": String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        }),
+        Err(e) => serde_json::json!({
+            "current_version": CURRENT_VERSION,
+            "update_available": false,
+            "error": format!("curl unavailable: {e}"),
+        }),
+    }
+}
+
+async fn run_ota_update(log_path: std::path::PathBuf) {
+    let script = r#"
+set -e
+REPO_DIR="${NGX_RTMP_RS_DIR:-}"
+for d in "$REPO_DIR" /opt/nginx-rtmp-v2-kubo /opt/nginx-rtmp-rs; do
+  if [ -n "$d" ] && [ -f "$d/Cargo.toml" ]; then REPO_DIR="$d"; break; fi
+done
+if [ -z "$REPO_DIR" ]; then echo "Repo directory not found" >&2; exit 1; fi
+cd "$REPO_DIR"
+echo "Updating repository in $REPO_DIR..."
+git fetch origin main
+git reset --hard origin/main
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+echo "Building release module..."
+cargo build --release -p ngx-rtmp-ffi
+MOD_DST="/usr/local/nginx/modules/libngx_rtmp_rs.so"
+echo "Scheduling module swap and nginx-rtmp restart..."
+nohup sh -c "sleep 1 && systemctl stop nginx-rtmp && cp '$REPO_DIR/target/release/libngx_rtmp_rs.so' '$MOD_DST' && systemctl start nginx-rtmp" >/dev/null 2>&1 &
+echo "[UPDATE_DONE] Build complete; service restarting."
+"#;
+    let out = tokio::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .await;
+    let mut msg = String::new();
+    match out {
+        Ok(o) => {
+            msg.push_str(&String::from_utf8_lossy(&o.stdout));
+            msg.push_str(&String::from_utf8_lossy(&o.stderr));
+            if !o.status.success() {
+                msg.push_str("\n[UPDATE_FAILED]\n");
+            }
+        }
+        Err(e) => {
+            msg.push_str(&format!("Failed to execute update: {e}\n[UPDATE_FAILED]\n"));
+        }
+    }
+    let _ = tokio::fs::write(&log_path, msg.as_bytes()).await;
 }
 
 fn tail_file_lines(path: &std::path::Path, max_lines: usize) -> Option<String> {

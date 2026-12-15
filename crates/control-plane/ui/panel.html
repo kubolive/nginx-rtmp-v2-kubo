@@ -31,12 +31,14 @@
     </button>
     <button class="nav-item" onclick="switchTab('system', this)">
       <span><i class="fa-solid fa-heart-pulse fa-fw"></i>&nbsp; RTMP Watchdog &amp; Logs</span>
+      <span class="nav-pill" id="nav-update-pill" style="display:none; background:#d97706;">NEW</span>
     </button>
     <button class="nav-item" onclick="switchTab('account', this)">
       <span><i class="fa-solid fa-user-gear fa-fw"></i>&nbsp; Account</span>
     </button>
   </nav>
   <div class="sb-footer">
+    <div id="sb-ver">VER: --</div>
     <div id="sb-pid">PID: --</div>
     <div id="sb-uptime">UP: 0s</div>
   </div>
@@ -46,6 +48,7 @@
   <header class="topbar">
     <div class="topbar-title" id="page-title">Media &amp; Live Streams</div>
     <div class="topbar-right">
+      <button class="badge warn" id="update-banner" style="display:none; cursor:pointer;" onclick="switchTab('system', document.querySelectorAll('.nav-item')[3])"><i class="fa-solid fa-cloud-arrow-down"></i> Update Available</button>
       <span class="badge ok" id="worker-badge">ENGINE: ACTIVE</span>
       <span class="badge" id="sse-badge">SSE: CONNECTING</span>
       <button class="btn sm" onclick="refreshStreams()"><i class="fa-solid fa-rotate"></i> Refresh</button>
@@ -389,6 +392,21 @@
             <span class="form-hint">Disconnect if no new RTMP packets arrive within this window (default 15000 ms)</span>
           </div>
         </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Software Update (GitHub OTA)</div>
+            <div class="section-desc">Check for new releases on GitHub, inspect changelog, and pull/compile/restart automatically</div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="badge" id="upd-badge">Checking...</span>
+            <button class="btn" onclick="checkForUpdates(true)"><i class="fa-solid fa-magnifying-glass"></i> Check Updates</button>
+            <button class="btn primary" id="upd-apply-btn" style="display:none;" onclick="applyOtaUpdate()"><i class="fa-solid fa-cloud-arrow-down"></i> Pull, Build &amp; Update</button>
+          </div>
+        </div>
+        <pre class="logbox" id="upd-changelog" style="height:140px;">Click "Check Updates" to fetch latest release notes from GitHub.</pre>
       </section>
 
       <section class="card">
