@@ -647,8 +647,8 @@ const app = (document.getElementById('pull-app').value || '').trim();
 const stream = (document.getElementById('pull-stream').value || '').trim();
 const source_url = (document.getElementById('pull-url').value || '').trim();
 const reconnect_ms = parseInt(document.getElementById('pull-reconnect').value || '3000', 10);
-if (!app || !stream || !source_url.startsWith('rtmp://')) {
-showToast('Enter app, stream, and valid rtmp:// source URL');
+if (!app || !stream || !(source_url.startsWith('rtmp://') || source_url.startsWith('rtmps://'))) {
+showToast('Enter app, stream, and valid rtmp:// or rtmps:// source URL');
 return;
 }
 relayConfig.pulls.push({
@@ -668,8 +668,8 @@ const app = (document.getElementById('push-app').value || '').trim();
 const stream = (document.getElementById('push-stream').value || '').trim();
 const target_url = (document.getElementById('push-url').value || '').trim();
 const reconnect_ms = parseInt(document.getElementById('push-reconnect').value || '3000', 10);
-if (!app || !stream || !target_url.startsWith('rtmp://')) {
-showToast('Enter app, stream (or *), and valid rtmp:// target URL');
+if (!app || !stream || !(target_url.startsWith('rtmp://') || target_url.startsWith('rtmps://'))) {
+showToast('Enter app, stream (or *), and valid rtmp:// or rtmps:// target URL');
 return;
 }
 relayConfig.pushes.push({

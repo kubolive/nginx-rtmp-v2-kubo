@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtmpUrl {
+    pub use_tls: bool,
     pub host: String,
     pub port: u16,
     pub app: String,
@@ -18,9 +19,15 @@ pub struct RtmpUrl {
 impl RtmpUrl {
     pub fn parse(url: &str) -> Result<Self, RtmpError> {
         let trimmed = url.trim();
-        let rest = trimmed
-            .strip_prefix("rtmp://")
-            .ok_or(RtmpError::InvalidState("URL must start with rtmp://"))?;
+        let (use_tls, rest, default_port, scheme) = if let Some(r) = trimmed.strip_prefix("rtmps://") {
+            (true, r, 443u16, "rtmps")
+        } else if let Some(r) = trimmed.strip_prefix("rtmp://") {
+            (false, r, 1935u16, "rtmp")
+        } else {
+            return Err(RtmpError::InvalidState(
+                "URL must start with rtmp:// or rtmps://",
+            ));
+        };
         let (host_port, path) = rest
             .split_once('/')
             .ok_or(RtmpError::InvalidState("RTMP URL missing /app/stream"))?;
@@ -33,7 +40,7 @@ impl RtmpUrl {
                 .map_err(|_| RtmpError::InvalidState("invalid RTMP port"))?;
             (h.to_string(), parsed_port)
         } else {
-            (host_port.to_string(), 1935)
+            (host_port.to_string(), default_port)
         };
 
         let path = path.trim_start_matches('/');
@@ -46,13 +53,14 @@ impl RtmpUrl {
             }
         };
 
-        let tc_url = if port == 1935 {
-            format!("rtmp://{host}/{app}")
+        let tc_url = if port == default_port {
+            format!("{scheme}://{host}/{app}")
         } else {
-            format!("rtmp://{host}:{port}/{app}")
+            format!("{scheme}://{host}:{port}/{app}")
         };
 
         Ok(Self {
+            use_tls,
             host,
             port,
             app,
@@ -483,9 +491,17 @@ mod tests {
         assert_eq!(u1.tc_url, "rtmp://live.example.com/live");
 
         let u2 = RtmpUrl::parse("rtmp://10.0.0.5:1936/app/key_123").unwrap();
+        assert!(!u2.use_tls);
         assert_eq!(u2.port, 1936);
         assert_eq!(u2.socket_addr(), "10.0.0.5:1936");
         assert_eq!(u2.tc_url, "rtmp://10.0.0.5:1936/app");
+
+        let u3 = RtmpUrl::parse("rtmps://live-api-s.facebook.com/rtmp/FB-12345").unwrap();
+        assert!(u3.use_tls);
+        assert_eq!(u3.port, 443);
+        assert_eq!(u3.app, "rtmp");
+        assert_eq!(u3.stream, "FB-12345");
+        assert_eq!(u3.tc_url, "rtmps://live-api-s.facebook.com/rtmp");
     }
 
     #[test]

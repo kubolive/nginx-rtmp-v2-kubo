@@ -3,11 +3,49 @@ use media_pipeline::{RelayPullRule, RelayPushRule, RelayStatusEntry, StreamConte
 use rtmp_protocol::{ClientAction, RtmpClientRole, RtmpClientSession, RtmpUrl, StreamKey};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::{Arc, OnceLock};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Duration};
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
+
+trait RelayStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> RelayStream for T {}
+
+fn tls_connector() -> &'static TlsConnector {
+    static CONN: OnceLock<TlsConnector> = OnceLock::new();
+    CONN.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("rustls versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+        TlsConnector::from(Arc::new(cfg))
+    })
+}
+
+async fn connect_relay_stream(url: &RtmpUrl) -> Result<Box<dyn RelayStream>, String> {
+    let tcp = TcpStream::connect(url.socket_addr())
+        .await
+        .map_err(|e| format!("connect failed: {e}"))?;
+    if !url.use_tls {
+        return Ok(Box::new(tcp));
+    }
+    let server_name = ServerName::try_from(url.host.clone())
+        .map_err(|_| format!("invalid TLS host: {}", url.host))?;
+    let tls = tls_connector()
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    Ok(Box::new(tls))
+}
 
 pub async fn run_relay_supervisor(engine: Arc<EngineRuntime>) {
     let mut active_pulls: HashMap<String, (String, JoinHandle<()>)> = HashMap::new();
@@ -184,7 +222,7 @@ async fn run_pull_worker(engine: Arc<EngineRuntime>, rule: RelayPullRule) {
         );
 
         let sid = engine.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let err_msg = match TcpStream::connect(parsed.socket_addr()).await {
+        let err_msg = match connect_relay_stream(&parsed).await {
             Ok(mut socket) => {
                 let mut client = RtmpClientSession::new(RtmpClientRole::Pull, parsed);
                 let mut published = false;
@@ -292,7 +330,7 @@ async fn run_pull_worker(engine: Arc<EngineRuntime>, rule: RelayPullRule) {
                 }
                 reason
             }
-            Err(e) => format!("connect failed: {e}"),
+            Err(e) => e,
         };
 
         update_status(
@@ -353,7 +391,7 @@ async fn run_push_worker(
             total_bytes,
         );
 
-        let err_msg = match TcpStream::connect(parsed.socket_addr()).await {
+        let err_msg = match connect_relay_stream(&parsed).await {
             Ok(mut socket) => {
                 let mut client = RtmpClientSession::new(RtmpClientRole::Push, parsed);
                 let mut buf = vec![0u8; 32 * 1024];
@@ -515,7 +553,7 @@ async fn run_push_worker(
                 }
                 reason
             }
-            Err(e) => format!("connect failed: {e}"),
+            Err(e) => e,
         };
 
         update_status(
