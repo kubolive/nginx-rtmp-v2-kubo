@@ -3,6 +3,10 @@ name = "control-plane"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+no-ota = []
+
 [dependencies]
 rtmp-protocol = { path = "../rtmp-protocol" }
 media-pipeline = { path = "../media-pipeline" }

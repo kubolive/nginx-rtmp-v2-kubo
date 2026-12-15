@@ -399,12 +399,25 @@ pub async fn handle_http_conn(
     }
 
     if method == "GET" && path == "/api/v1/system/update/check" {
+        if cfg!(feature = "no-ota") {
+            return send_cors_response(
+                &mut writer,
+                &cors_hdr,
+                "200 OK",
+                "application/json",
+                b"{\"ota_disabled\":true,\"update_available\":false}",
+            )
+            .await;
+        }
         let res = check_github_release().await;
         let json = serde_json::to_vec(&res).unwrap_or_default();
         return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
     }
 
     if method == "GET" && path == "/api/v1/system/update/status" {
+        if cfg!(feature = "no-ota") {
+            return send_cors_response(&mut writer, &cors_hdr, "404 Not Found", "text/plain", b"OTA disabled").await;
+        }
         let log_path = state.nginx_cfg.data_dir.join("update.log");
         let log = tail_file_lines(&log_path, 80).unwrap_or_default();
         let status = if log.contains("[UPDATE_DONE]") {
@@ -426,6 +439,9 @@ pub async fn handle_http_conn(
     }
 
     if method == "POST" && path == "/api/v1/system/update/apply" {
+        if cfg!(feature = "no-ota") {
+            return send_cors_response(&mut writer, &cors_hdr, "404 Not Found", "text/plain", b"OTA disabled").await;
+        }
         let log_path = state.nginx_cfg.data_dir.join("update.log");
         let _ = std::fs::create_dir_all(&state.nginx_cfg.data_dir);
         let _ = std::fs::write(&log_path, "[nginx-rtmp-rs] Starting OTA update from GitHub...\n");

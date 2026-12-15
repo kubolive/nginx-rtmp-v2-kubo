@@ -11,6 +11,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 default = []
 # Enabled by NGINX ./configure (`config`) so NGINX's own generated ngx_modules.c provides ngx_modules/ngx_module_names.
 nginx-configure = []
+no-ota = ["control-plane/no-ota"]
 
 [dependencies]
 rtmp-protocol = { path = "../rtmp-protocol" }

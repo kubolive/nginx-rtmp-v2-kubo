@@ -371,6 +371,15 @@ async function checkForUpdates(manual) {
     const res = await fetch('/api/v1/system/update/check');
     if (!res.ok) return;
     const d = await res.json();
+    if (d.ota_disabled) {
+      const card = document.getElementById('ota-card');
+      if (card) card.style.display = 'none';
+      const pill = document.getElementById('nav-update-pill');
+      if (pill) pill.style.display = 'none';
+      const banner = document.getElementById('update-banner');
+      if (banner) banner.style.display = 'none';
+      return;
+    }
     document.getElementById('sb-ver').textContent = 'VER: v' + (d.current_version || '--');
     const badge = document.getElementById('upd-badge');
     const btn = document.getElementById('upd-apply-btn');
