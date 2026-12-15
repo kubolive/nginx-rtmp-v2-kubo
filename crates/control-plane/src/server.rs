@@ -362,9 +362,6 @@ pub async fn handle_http_conn(
     }
 
     if method == "POST" && path == "/api/v1/streams/kick" {
-        if !state.validate_auth(headers.get("authorization").map(|s| s.as_str())) {
-            return send_cors_response(&mut writer, &cors_hdr, "401 Unauthorized", "text/plain", b"Unauthorized").await;
-        }
         if let Ok(req) = serde_json::from_slice::<KickRequest>(&body) {
             let kicked = state.pipeline.kick_stream_publisher(&req.stream);
             let json = serde_json::to_vec(&serde_json::json!({ "kicked_session": kicked })).unwrap_or_default();
