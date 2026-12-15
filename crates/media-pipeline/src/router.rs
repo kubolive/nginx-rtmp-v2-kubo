@@ -565,7 +565,7 @@ impl MediaPipeline {
         } else {
             (3_000_000, 1920, 1080)
         };
-        let mut fps = 30.0f32;
+        let mut fps = 0.0f32;
         if let Some(ctx) = self.streams.get(&key.full_path()) {
             let cw = ctx.width.load(Ordering::Relaxed) as u32;
             let ch = ctx.height.load(Ordering::Relaxed) as u32;
@@ -604,7 +604,26 @@ impl MediaPipeline {
 
     pub fn master_playlist_for(&self, app: &str, group_name: &str, playlist_file: &str) -> Option<String> {
         let key = format!("{app}/{group_name}");
-        let renditions = self.abr_groups.get(&key)?;
+        let mut renditions = self.abr_groups.get(&key)?.clone();
+        for r in &mut renditions {
+            let stream_key = format!("{app}/{}", r.stream_name);
+            if let Some(ctx) = self.streams.get(&stream_key) {
+                let cw = ctx.width.load(Ordering::Relaxed) as u32;
+                let ch = ctx.height.load(Ordering::Relaxed) as u32;
+                if cw > 0 && ch > 0 {
+                    r.width = cw;
+                    r.height = ch;
+                }
+                let kbps = ctx.measured_kbps.load(Ordering::Relaxed);
+                if kbps > 0 {
+                    r.bandwidth_bps = kbps * 1000;
+                }
+                let fx10 = ctx.measured_fps_x10.load(Ordering::Relaxed);
+                if fx10 > 0 {
+                    r.fps = fx10 as f32 / 10.0;
+                }
+            }
+        }
         Some(generate_master_playlist_with_file(app, &renditions, playlist_file))
     }
 

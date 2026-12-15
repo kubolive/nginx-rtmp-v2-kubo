@@ -45,19 +45,25 @@ pub fn generate_master_playlist_with_file(
 
     for r in sorted {
         let codecs = r.codec_string();
+        let fps_part = if r.fps > 0.0 {
+            format!(",FRAME-RATE={:.3}", r.fps)
+        } else {
+            String::new()
+        };
         if r.width > 0 && r.height > 0 {
             out.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{},FRAME-RATE={:.3},CODECS=\"{}\"\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{}{},CODECS=\"{}\"\n",
                 r.bandwidth_bps.max(128_000),
                 r.width,
                 r.height,
-                if r.fps > 0.0 { r.fps } else { 30.0 },
+                fps_part,
                 codecs
             ));
         } else {
             out.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"\n",
+                "#EXT-X-STREAM-INF:BANDWIDTH={}{},CODECS=\"{}\"\n",
                 r.bandwidth_bps.max(128_000),
+                fps_part,
                 codecs
             ));
         }
