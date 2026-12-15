@@ -278,3 +278,9 @@ All settings are automatically persisted to JSON inside `rtmp_rs_data_dir` and s
 ```bash
 cargo test --workspace
 ```
+
+---
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
