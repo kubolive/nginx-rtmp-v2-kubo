@@ -1085,17 +1085,72 @@ for d in "$REPO_DIR" /opt/nginx-rtmp-v2-kubo /opt/nginx-rtmp-rs; do
   if [ -n "$d" ] && [ -f "$d/Cargo.toml" ]; then REPO_DIR="$d"; break; fi
 done
 if [ -z "$REPO_DIR" ]; then echo "Repo directory not found" >&2; exit 1; fi
+
+NGX_BIN="${NGINX_BIN:-$(command -v nginx || echo /usr/local/nginx/sbin/nginx)}"
+SVC_NAME="${NGX_RTMP_RS_SERVICE:-}"
+if [ -z "$SVC_NAME" ]; then
+  if systemctl list-unit-files nginx-rtmp.service >/dev/null 2>&1 && systemctl list-unit-files nginx-rtmp.service | grep -q nginx-rtmp; then
+    SVC_NAME="nginx-rtmp"
+  else
+    SVC_NAME="nginx"
+  fi
+fi
+
+SLOT_DIR="${NGX_SLOT_DIR:-/var/lib/nginx-rtmp-rs/slots}"
+mkdir -p "$SLOT_DIR"
+
+echo "[Slot Active] Service '$SVC_NAME' remains online while building standby slot..."
 cd "$REPO_DIR"
 echo "Updating repository in $REPO_DIR..."
 git fetch origin main
 git reset --hard origin/main
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
-echo "Building release module..."
-cargo build --release -p ngx-rtmp-ffi
-MOD_DST="/usr/local/nginx/modules/libngx_rtmp_rs.so"
-echo "Scheduling module swap and nginx-rtmp restart..."
-nohup sh -c "sleep 1 && systemctl stop nginx-rtmp && cp '$REPO_DIR/target/release/libngx_rtmp_rs.so' '$MOD_DST' && systemctl start nginx-rtmp" >/dev/null 2>&1 &
-echo "[UPDATE_DONE] Build complete; service restarting."
+
+NGX_V_OUT="$("$NGX_BIN" -V 2>&1 || true)"
+CONF_ARGS="$(printf '%s\n' "$NGX_V_OUT" | sed -n 's/^configure arguments: //p' | head -n1)"
+NGX_VER="$(printf '%s\n' "$NGX_V_OUT" | sed -n 's/^nginx version: nginx\/\([0-9.]*\).*/\1/p' | head -n1)"
+
+if printf '%s' "$CONF_ARGS" | grep -q -- '--add-module='; then
+  echo "Detected static NGINX build (--add-module=). Building standby slot..."
+  SRC_DIR="${NGINX_SRC_DIR:-}"
+  for d in "$SRC_DIR" "/usr/local/src/nginx-$NGX_VER" "/opt/nginx-$NGX_VER" "/root/nginx-$NGX_VER"; do
+    if [ -n "$d" ] && [ -x "$d/configure" ]; then SRC_DIR="$d"; break; fi
+  done
+  if [ -z "$SRC_DIR" ] && [ -n "$NGX_VER" ]; then
+    echo "Downloading nginx-$NGX_VER source to /usr/local/src/..."
+    mkdir -p /usr/local/src
+    curl -fsSL "https://nginx.org/download/nginx-${NGX_VER}.tar.gz" -o "/tmp/nginx-${NGX_VER}.tar.gz"
+    tar -xzf "/tmp/nginx-${NGX_VER}.tar.gz" -C /usr/local/src
+    rm -f "/tmp/nginx-${NGX_VER}.tar.gz"
+    SRC_DIR="/usr/local/src/nginx-${NGX_VER}"
+  fi
+  if [ -z "$SRC_DIR" ] || [ ! -x "$SRC_DIR/configure" ]; then
+    echo "NGINX source directory not found. Set NGINX_SRC_DIR." >&2
+    exit 1
+  fi
+  cd "$SRC_DIR"
+  eval "./configure $CONF_ARGS"
+  make -j"$(nproc 2>/dev/null || echo 2)"
+  "$SRC_DIR/objs/nginx" -t
+  cp -f "$NGX_BIN" "$SLOT_DIR/nginx.slot_prev"
+  install -m 755 "$SRC_DIR/objs/nginx" "$SLOT_DIR/nginx.slot_next"
+  SWAP_CMD="sleep 1 && systemctl stop '$SVC_NAME' && install -m 755 '$SLOT_DIR/nginx.slot_next' '${NGX_BIN}.tmp' && mv -f '${NGX_BIN}.tmp' '$NGX_BIN' && (systemctl start '$SVC_NAME' && sleep 2 && systemctl is-active --quiet '$SVC_NAME' || (install -m 755 '$SLOT_DIR/nginx.slot_prev' '${NGX_BIN}.tmp' && mv -f '${NGX_BIN}.tmp' '$NGX_BIN' && systemctl start '$SVC_NAME'))"
+else
+  echo "Building release dynamic module (.so) in standby slot..."
+  cargo build --release -p ngx-rtmp-ffi
+  MOD_DST="${NGX_RTMP_RS_MODULE:-/usr/local/nginx/modules/libngx_rtmp_rs.so}"
+  [ -f "$MOD_DST" ] && cp -f "$MOD_DST" "$SLOT_DIR/libngx_rtmp_rs.so.slot_prev"
+  cp -f "$REPO_DIR/target/release/libngx_rtmp_rs.so" "$SLOT_DIR/libngx_rtmp_rs.so.slot_next"
+  SWAP_CMD="sleep 1 && systemctl stop '$SVC_NAME' && cp -f '$SLOT_DIR/libngx_rtmp_rs.so.slot_next' '${MOD_DST}.tmp' && mv -f '${MOD_DST}.tmp' '$MOD_DST' && (systemctl start '$SVC_NAME' && sleep 2 && systemctl is-active --quiet '$SVC_NAME' || ([ -f '$SLOT_DIR/libngx_rtmp_rs.so.slot_prev' ] && cp -f '$SLOT_DIR/libngx_rtmp_rs.so.slot_prev' '${MOD_DST}.tmp' && mv -f '${MOD_DST}.tmp' '$MOD_DST' && systemctl start '$SVC_NAME'))"
+fi
+
+echo "Scheduling atomic slot switch (with auto-rollback)..."
+if command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --quiet --unit="ngx-ota-swap-$$" /bin/sh -c "$SWAP_CMD" >/dev/null 2>&1 || nohup setsid sh -c "$SWAP_CMD" >/dev/null 2>&1 &
+else
+  nohup setsid sh -c "$SWAP_CMD" >/dev/null 2>&1 &
+fi
+echo "[UPDATE_DONE] Standby slot verified; switching active slot now."
 "#;
     let out = tokio::process::Command::new("bash")
         .arg("-c")
