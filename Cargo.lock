@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "control-plane"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -99,15 +99,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "crossbeam-channel"
-version = "0.5.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -239,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "media-pipeline"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "bytes",
@@ -275,18 +266,16 @@ dependencies = [
 
 [[package]]
 name = "ngx-rtmp-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "control-plane",
- "crossbeam-channel",
  "dashmap",
  "libc",
  "media-pipeline",
  "rtmp-protocol",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -392,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "hmac",
@@ -563,34 +552,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
-
-[[package]]
-name = "tracing"
-version = "0.1.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
-dependencies = [
- "pin-project-lite",
- "tracing-attributes",
- "tracing-core",
-]
-
-[[package]]
-name = "tracing-attributes"
-version = "0.1.32"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "tracing-core"
-version = "0.1.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "typenum"

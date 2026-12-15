@@ -3,7 +3,7 @@
 pub mod bridge;
 pub mod ngx_sys;
 
-use bridge::{start_engine, EngineConfig};
+use bridge::{shutdown_engine, start_engine, EngineConfig};
 use libc::{c_char, c_void};
 use ngx_sys::{
     NgxCommand, NgxConf, NgxCoreModuleCtx, NgxModule, NgxStr, ShmTelemetryHeader, NGX_CONF_TAKE1,
@@ -32,23 +32,23 @@ unsafe extern "C" fn init_core_conf(_cycle: *mut c_void, _conf: *mut c_void) -> 
 extern "C" {
     /// NGINX global: 0=single, 1=master, 2=signaller, 3=worker, 4=helper (cache manager/loader).
     static ngx_process: usize;
+    /// NGINX global worker index (0..worker_processes-1).
+    static ngx_worker: usize;
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn current_process_kind() -> usize {
-    ngx_process
+unsafe fn should_host_engine() -> bool {
+    (ngx_process == 0 || ngx_process == 3) && ngx_worker == 0
 }
 
 #[cfg(not(target_os = "linux"))]
-unsafe fn current_process_kind() -> usize {
-    0
+unsafe fn should_host_engine() -> bool {
+    true
 }
 
-unsafe extern "C" fn init_process(_cycle: *mut c_void) -> isize {
-    // Only real workers (or single-process mode) may host the engine; cache manager/loader
-    // helpers exit on their own and would take the listeners down with them.
-    let proc_kind = current_process_kind();
-    if proc_kind != 0 && proc_kind != 3 {
+#[no_mangle]
+pub unsafe extern "C" fn ngx_rtmp_rs_ffi_init_process() -> isize {
+    if !should_host_engine() {
         return NGX_OK;
     }
 
@@ -61,6 +61,62 @@ unsafe extern "C" fn init_process(_cycle: *mut c_void) -> isize {
         Ok(_) => NGX_OK,
         Err(_) => NGX_ERROR,
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ngx_rtmp_rs_ffi_exit_process() {
+    if should_host_engine() {
+        shutdown_engine();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ngx_rtmp_rs_ffi_set_web_port(arg: *const c_char) {
+    if arg.is_null() {
+        return;
+    }
+    if let Ok(s) = std::ffi::CStr::from_ptr(arg).to_str() {
+        let lock = NGX_RTMP_RS_CONF.get_or_init(|| Mutex::new(EngineConfig::default()));
+        if let Ok(mut guard) = lock.lock() {
+            guard.control_listen = parse_listen_arg(s, "127.0.0.1");
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ngx_rtmp_rs_ffi_set_rtmp_port(arg: *const c_char) {
+    if arg.is_null() {
+        return;
+    }
+    if let Ok(s) = std::ffi::CStr::from_ptr(arg).to_str() {
+        let lock = NGX_RTMP_RS_CONF.get_or_init(|| Mutex::new(EngineConfig::default()));
+        if let Ok(mut guard) = lock.lock() {
+            guard.rtmp_listen = parse_listen_arg(s, "0.0.0.0");
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ngx_rtmp_rs_ffi_set_data_dir(arg: *const c_char) {
+    if arg.is_null() {
+        return;
+    }
+    if let Ok(s) = std::ffi::CStr::from_ptr(arg).to_str() {
+        let lock = NGX_RTMP_RS_CONF.get_or_init(|| Mutex::new(EngineConfig::default()));
+        if let Ok(mut guard) = lock.lock() {
+            let p = PathBuf::from(s.trim());
+            guard.data_dir = p.clone();
+            guard.dvr_spillover_dir = Some(p);
+        }
+    }
+}
+
+unsafe extern "C" fn init_process(_cycle: *mut c_void) -> isize {
+    ngx_rtmp_rs_ffi_init_process()
+}
+
+unsafe extern "C" fn exit_process(_cycle: *mut c_void) {
+    ngx_rtmp_rs_ffi_exit_process();
 }
 
 /// Initializes a shared memory zone (`ngx_shm_zone_t`) for cross-worker atomic counters.
@@ -204,6 +260,7 @@ static NGX_RTMP_RS_COMMANDS: [NgxCommand; 6] = [
     NgxCommand::null(),
 ];
 
+#[cfg(not(feature = "nginx-configure"))]
 #[no_mangle]
 pub static mut ngx_rtmp_rs_module: NgxModule = NgxModule {
     ctx_index: usize::MAX,
@@ -221,7 +278,7 @@ pub static mut ngx_rtmp_rs_module: NgxModule = NgxModule {
     init_process: Some(init_process),
     init_thread: None,
     exit_thread: None,
-    exit_process: None,
+    exit_process: Some(exit_process),
     exit_master: None,
     spare_hook0: 0,
     spare_hook1: 0,

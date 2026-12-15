@@ -1,23 +1,14 @@
-//! Lock-free bridge between NGINX's non-blocking event loop (`ngx_event_t`)
-//! and the dedicated multi-threaded `tokio` media & control-plane runtime.
+//! Multi-threaded `tokio` media & control-plane runtime hosted inside NGINX worker 0.
 
-use bytes::Bytes;
-use control_plane::{run_http_control_plane, ControlPlaneState, NginxControlConfig};
-use crossbeam_channel::{Receiver, Sender};
+use control_plane::{run_http_control_plane_with_listener, ControlPlaneState, NginxControlConfig};
 use media_pipeline::MediaPipeline;
 use rtmp_protocol::{RtmpSession, SessionAction};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
-
-#[derive(Debug)]
-pub enum BridgeEvent {
-    SocketBytes { session_id: u64, data: Bytes },
-    SocketClosed { session_id: u64 },
-}
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -39,22 +30,26 @@ impl Default for EngineConfig {
 }
 
 pub struct EngineRuntime {
-    pub tokio_rt: Runtime,
+    pub tokio_rt: Mutex<Option<Runtime>>,
     pub pipeline: Arc<MediaPipeline>,
     pub control_state: Arc<ControlPlaneState>,
-    pub event_tx: Sender<BridgeEvent>,
     next_session_id: AtomicU64,
 }
 
-static GLOBAL_ENGINE: OnceLock<Arc<EngineRuntime>> = OnceLock::new();
+static GLOBAL_ENGINE: Mutex<Option<Arc<EngineRuntime>>> = Mutex::new(None);
 
 pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Error> {
-    if let Some(existing) = GLOBAL_ENGINE.get() {
-        return Ok(Arc::clone(existing));
+    if let Ok(guard) = GLOBAL_ENGINE.lock() {
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(threads)
         .thread_name("ngx-rtmp-rs")
         .enable_all()
         .build()?;
@@ -68,50 +63,56 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
         Arc::clone(&pipeline),
         nginx_cfg,
     ));
-    let (event_tx, event_rx) = crossbeam_channel::bounded::<BridgeEvent>(4096);
+
+    // Fail-fast: bind both listeners before returning NGX_OK to NGINX
+    let http_listener = tokio_rt.block_on(TcpListener::bind(&cfg.control_listen)).map_err(|e| {
+        eprintln!("[ngx-rtmp-rs] Failed to bind HTTP control plane {}: {e}", cfg.control_listen);
+        e
+    })?;
+    let rtmp_listener = tokio_rt.block_on(TcpListener::bind(&cfg.rtmp_listen)).map_err(|e| {
+        eprintln!("[ngx-rtmp-rs] Failed to bind RTMP listener {}: {e}", cfg.rtmp_listen);
+        e
+    })?;
 
     let engine = Arc::new(EngineRuntime {
-        tokio_rt,
+        tokio_rt: Mutex::new(Some(tokio_rt)),
         pipeline: Arc::clone(&pipeline),
         control_state: Arc::clone(&control_state),
-        event_tx,
         next_session_id: AtomicU64::new(1),
     });
 
-    // Spawn HTTP Control Plane + /panel + HTTP-FLV + LL-HLS + DVR
-    let ctrl_addr = cfg.control_listen.clone();
-    let ctrl_st = Arc::clone(&control_state);
-    engine.tokio_rt.spawn(async move {
-        let _ = run_http_control_plane(&ctrl_addr, ctrl_st).await;
-    });
+    if let Ok(rt_guard) = engine.tokio_rt.lock() {
+        if let Some(rt) = rt_guard.as_ref() {
+            let ctrl_st = Arc::clone(&control_state);
+            rt.spawn(async move {
+                let _ = run_http_control_plane_with_listener(http_listener, ctrl_st).await;
+            });
+            let eng_clone = Arc::clone(&engine);
+            rt.spawn(async move {
+                let _ = run_rtmp_listener(rtmp_listener, eng_clone).await;
+            });
+        }
+    }
 
-    // Spawn RTMP/E-RTMP ingest listener
-    let rtmp_addr = cfg.rtmp_listen.clone();
-    let eng_clone = Arc::clone(&engine);
-    engine.tokio_rt.spawn(async move {
-        let _ = run_rtmp_listener(&rtmp_addr, eng_clone).await;
-    });
-
-    // Spawn lock-free bridge consumer for NGINX-posted socket events
-    engine.tokio_rt.spawn(async move {
-        consume_ngx_bridge_events(event_rx).await;
-    });
-
-    let _ = GLOBAL_ENGINE.set(Arc::clone(&engine));
+    if let Ok(mut guard) = GLOBAL_ENGINE.lock() {
+        *guard = Some(Arc::clone(&engine));
+    }
     Ok(engine)
 }
 
-async fn consume_ngx_bridge_events(rx: Receiver<BridgeEvent>) {
-    while let Ok(evt) = rx.recv() {
-        match evt {
-            BridgeEvent::SocketBytes { .. } => {}
-            BridgeEvent::SocketClosed { .. } => {}
+pub fn shutdown_engine() {
+    if let Ok(mut guard) = GLOBAL_ENGINE.lock() {
+        if let Some(engine) = guard.take() {
+            if let Ok(mut rt_guard) = engine.tokio_rt.lock() {
+                if let Some(rt) = rt_guard.take() {
+                    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+                }
+            }
         }
     }
 }
 
-async fn run_rtmp_listener(addr: &str, engine: Arc<EngineRuntime>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
+async fn run_rtmp_listener(listener: TcpListener, engine: Arc<EngineRuntime>) -> std::io::Result<()> {
     loop {
         let (socket, _) = listener.accept().await?;
         let sid = engine.next_session_id.fetch_add(1, Ordering::Relaxed);

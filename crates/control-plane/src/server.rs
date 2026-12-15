@@ -135,6 +135,13 @@ pub async fn run_http_control_plane(
     state: Arc<ControlPlaneState>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
+    run_http_control_plane_with_listener(listener, state).await
+}
+
+pub async fn run_http_control_plane_with_listener(
+    listener: TcpListener,
+    state: Arc<ControlPlaneState>,
+) -> std::io::Result<()> {
     loop {
         let (socket, _) = listener.accept().await?;
         let st = Arc::clone(&state);
