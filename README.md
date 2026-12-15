@@ -48,7 +48,7 @@ High-performance Rust rewrite of `nginx-rtmp-module` (`ngx_rtmp_rs_module`), bui
 
 **Dynamic module (`--add-dynamic-module`):**
 ```bash
-git clone https://github.com/<your-user>/nginx-rtmp-v2-kubo.git
+git clone https://github.com/kubolive/nginx-rtmp-v2-kubo.git
 cd nginx-1.25.3
 ./configure --add-dynamic-module=../nginx-rtmp-v2-kubo
 make modules
