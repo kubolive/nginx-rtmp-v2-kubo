@@ -1,0 +1,25 @@
+[package]
+name = "ngx-rtmp-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ngx_rtmp_rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = []
+# Enabled by NGINX ./configure (`config`) so NGINX's own generated ngx_modules.c provides ngx_modules/ngx_module_names.
+nginx-configure = []
+
+[dependencies]
+rtmp-protocol = { path = "../rtmp-protocol" }
+media-pipeline = { path = "../media-pipeline" }
+control-plane = { path = "../control-plane" }
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+dashmap.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+libc.workspace = true

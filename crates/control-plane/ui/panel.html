@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kubo Stream Server // Media Control Plane</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+<link rel="stylesheet" href="/panel/panel.css" />
+</head>
+<body>
+
+<aside class="sidebar">
+  <div class="sb-brand">
+    <div class="sb-logo"><i class="fa-solid fa-tower-broadcast"></i></div>
+    <div>
+      <div>Kubo Media</div>
+      <div style="font-size:10px; color:#94a3b8; font-weight:400;">NGINX-RTMP-RS</div>
+    </div>
+  </div>
+  <nav class="sb-nav">
+    <button class="nav-item active" onclick="switchTab('streams', this)">
+      <span><i class="fa-solid fa-video fa-fw"></i>&nbsp; Media &amp; Streams</span>
+      <span class="nav-pill" id="nav-stream-count">0</span>
+    </button>
+    <button class="nav-item" onclick="switchTab('dvr', this)">
+      <span><i class="fa-solid fa-hard-drive fa-fw"></i>&nbsp; DVR &amp; Storage</span>
+      <span class="nav-pill" id="nav-dvr-badge">ON</span>
+    </button>
+    <button class="nav-item" onclick="switchTab('security', this)">
+      <span><i class="fa-solid fa-shield-halved fa-fw"></i>&nbsp; DRM &amp; Access ACL</span>
+    </button>
+    <button class="nav-item" onclick="switchTab('system', this)">
+      <span><i class="fa-solid fa-heart-pulse fa-fw"></i>&nbsp; RTMP Watchdog &amp; Logs</span>
+    </button>
+    <button class="nav-item" onclick="switchTab('account', this)">
+      <span><i class="fa-solid fa-user-gear fa-fw"></i>&nbsp; Account</span>
+    </button>
+  </nav>
+  <div class="sb-footer">
+    <div id="sb-pid">PID: --</div>
+    <div id="sb-uptime">UP: 0s</div>
+  </div>
+</aside>
+
+<div class="workspace">
+  <header class="topbar">
+    <div class="topbar-title" id="page-title">Media &amp; Live Streams</div>
+    <div class="topbar-right">
+      <span class="badge ok" id="worker-badge">ENGINE: ACTIVE</span>
+      <span class="badge" id="sse-badge">SSE: CONNECTING</span>
+      <button class="btn sm" onclick="refreshStreams()"><i class="fa-solid fa-rotate"></i> Refresh</button>
+      <button class="btn sm danger" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+    </div>
+  </header>
+
+  <main class="content">
+    <!-- TAB 1: STREAMS & TELEMETRY -->
+    <div id="tab-streams" class="tab-pane active">
+      <section class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label"><i class="fa-solid fa-arrow-down"></i> Ingress Bitrate</div>
+          <div class="kpi-val" id="kpi-in">0.00 Mbps</div>
+          <div class="kpi-sub" id="kpi-pubs">0 active publishers</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><i class="fa-solid fa-arrow-up"></i> Egress Bitrate</div>
+          <div class="kpi-val" id="kpi-out">0.00 Mbps</div>
+          <div class="kpi-sub" id="kpi-viewers">0 FLV / 0 HLS viewers</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><i class="fa-solid fa-memory"></i> Zero-Copy RAM Buffer</div>
+          <div class="kpi-val" id="kpi-ram">0.00 MB</div>
+          <div class="kpi-sub">GOP + LL-HLS Ring</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label"><i class="fa-solid fa-clock"></i> Server Uptime</div>
+          <div class="kpi-val" id="kpi-uptime">0s</div>
+          <div class="kpi-sub" id="kpi-pid">Master PID: --</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Real-Time Throughput (Mbps)</div>
+            <div class="section-desc">Live 1-second Server-Sent Events telemetry (Blue: Ingress, Green: Egress)</div>
+          </div>
+          <span class="badge">60s WINDOW</span>
+        </div>
+        <div class="chart-wrap">
+          <svg id="throughput-svg" viewBox="0 0 600 100" preserveAspectRatio="none">
+            <line x1="0" y1="25" x2="600" y2="25" stroke="#e2e8f0" stroke-width="1" />
+            <line x1="0" y1="50" x2="600" y2="50" stroke="#e2e8f0" stroke-width="1" />
+            <line x1="0" y1="75" x2="600" y2="75" stroke="#e2e8f0" stroke-width="1" />
+            <polyline id="line-in" fill="none" stroke="#2563eb" stroke-width="2" points="0,100 600,100" />
+            <polyline id="line-out" fill="none" stroke="#059669" stroke-width="2" points="0,100 600,100" />
+          </svg>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Active Streams</div>
+            <div class="section-desc">RTMP / E-RTMP ingest streams muxed to HTTP-FLV, HLS (MPEG-TS), LL-HLS (fMP4), and MPEG-DASH</div>
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Stream</th>
+                <th>Codec</th>
+                <th>Video</th>
+                <th>Bitrate</th>
+                <th>GOP</th>
+                <th>B-Frames</th>
+                <th>DVR</th>
+                <th>Clients</th>
+                <th>Playback &amp; Control</th>
+              </tr>
+            </thead>
+            <tbody id="streams-tbody">
+              <tr><td colspan="9" style="color:var(--muted); text-align:center; padding:24px;">Waiting for active RTMP/E-RTMP publishers...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: DVR & STORAGE -->
+    <div id="tab-dvr" class="tab-pane">
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">DVR Storage, Cache &amp; Backup Mirror</div>
+            <div class="section-desc">Configure primary recording directory, SSD/NVMe cache, secondary backup mirror, and retention limits</div>
+          </div>
+          <button class="btn primary" onclick="saveDvrConfig()"><i class="fa-solid fa-floppy-disk"></i> Save DVR Settings</button>
+        </div>
+
+        <div style="margin-bottom:14px;">
+          <label class="check-row">
+            <input type="checkbox" id="dvr-enabled" checked />
+            <span>Enable DVR Continuous Recording &amp; Timeshift</span>
+          </label>
+        </div>
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label>Primary DVR Path</label>
+            <input type="text" id="dvr-primary-dir" placeholder="Default: <data_dir> (e.g. /var/lib/ngx-rtmp-rs/dvr)" />
+            <span class="form-hint">Primary storage directory for .mkv / .idx recordings</span>
+          </div>
+          <div class="form-field">
+            <label>Backup DVR Path (2nd Mirror)</label>
+            <input type="text" id="dvr-backup-dir" placeholder="Optional: /mnt/dvr-backup" />
+            <span class="form-hint">Secondary DVR directory (auto-mirrored &amp; read fallback)</span>
+          </div>
+          <div class="form-field">
+            <label>DVR Cache Directory</label>
+            <input type="text" id="dvr-cache-dir" placeholder="Optional: /dev/shm/dvr-cache or /var/cache/dvr" />
+            <span class="form-hint">Fast cache directory for recently read fMP4 GOP fragments</span>
+          </div>
+          <div class="form-field">
+            <label>Cache Max Size (MB)</label>
+            <input type="number" id="dvr-cache-mb" value="256" min="16" max="65536" />
+            <span class="form-hint">Maximum disk cache size for DVR fragments</span>
+          </div>
+          <div class="form-field">
+            <label>Retention (Hours)</label>
+            <input type="number" id="dvr-retention" value="72" min="1" />
+            <span class="form-hint">Automatically prune recordings older than this</span>
+          </div>
+          <div class="form-field">
+            <label>Max Disk Quota (GB)</label>
+            <input type="number" id="dvr-maxgb" value="100" min="0.5" step="0.5" />
+            <span class="form-hint">Maximum total disk usage allowed for DVR</span>
+          </div>
+          <div class="form-field">
+            <label>Timeshift Live Window (GOPs)</label>
+            <input type="number" id="dvr-timeshift-gops" value="8" min="2" max="120" />
+            <span class="form-hint">Number of GOPs included in timeshift playlists</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Interactive DVR Time-Range &amp; Timeshift Builder</div>
+            <div class="section-desc">Synthesize instant HLS VOD playlists from recorded Matroska GOP archives</div>
+          </div>
+          <span class="badge">index_{start}_{stop}.m3u8</span>
+        </div>
+        <div class="field-row">
+          <select id="dvr-stream-select" onchange="syncDvrBounds()" style="max-width:340px;"></select>
+        </div>
+        <div class="field-row">
+          <span style="width:46px; color:var(--muted); font-weight:600;">Start</span>
+          <input type="range" id="dvr-start-slider" min="0" max="100" value="0" oninput="updateDvrPreview()" style="flex:1;" />
+          <span id="dvr-start-label" class="badge">--</span>
+        </div>
+        <div class="field-row">
+          <span style="width:46px; color:var(--muted); font-weight:600;">Stop</span>
+          <input type="range" id="dvr-stop-slider" min="0" max="100" value="100" oninput="updateDvrPreview()" style="flex:1;" />
+          <span id="dvr-stop-label" class="badge">--</span>
+        </div>
+        <div class="field-row">
+          <input type="text" id="dvr-url" readonly style="flex:1;" placeholder="/dvr/app/stream/index_start_stop.m3u8" />
+          <button class="btn primary" onclick="copyText(location.origin + document.getElementById('dvr-url').value)"><i class="fa-regular fa-copy"></i> Copy Full URL</button>
+          <button class="btn" onclick="previewDvrPlaylist()"><i class="fa-solid fa-eye"></i> Preview M3U8</button>
+        </div>
+        <pre class="logbox" id="dvr-preview" style="height:150px;"># Select an active stream with DVR segments to preview VOD playlist</pre>
+      </section>
+    </div>
+
+    <!-- TAB 3: DRM & ACCESS ACL -->
+    <div id="tab-security" class="tab-pane">
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Multi-Protocol DRM (HLS AES-128 / LL-HLS SAMPLE-AES / DASH ClearKey)</div>
+            <div class="section-desc">Configure segment encryption, key rotation cadence, and HMAC key URI signing</div>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <span class="badge" id="drm-status">LOADING</span>
+            <button class="btn danger" onclick="rotateDrmKey()"><i class="fa-solid fa-key"></i> Rotate Key Now</button>
+            <button class="btn primary" onclick="saveDrmConfig()"><i class="fa-solid fa-floppy-disk"></i> Save DRM Config</button>
+          </div>
+        </div>
+        <div class="field-row" style="margin-bottom:14px;">
+          <label class="check-row"><input type="checkbox" id="drm-enabled" /> HLS AES-128 / SAMPLE-AES</label>
+          <label class="check-row"><input type="checkbox" id="drm-clearkey" /> DASH ClearKey (cenc)</label>
+          <label class="check-row"><input type="checkbox" id="drm-sign" /> HMAC-Signed Key URI</label>
+        </div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label>Fragments Per Key</label>
+            <input type="number" id="drm-frags" value="5" min="1" max="1000" />
+          </div>
+          <div class="form-field">
+            <label>Key Token TTL (ms)</label>
+            <input type="number" id="drm-ttl" value="1500" min="200" max="60000" />
+          </div>
+          <div class="form-field">
+            <label>Key Storage Mode</label>
+            <select id="drm-storage">
+              <option value="RamOnly">RamOnly (Zero-Disk)</option>
+              <option value="DiskFile">DiskFile (.key)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Stream Publish / Play ACL</div>
+            <div class="section-desc">Require token authentication for RTMP publishers on specific app/stream keys</div>
+          </div>
+        </div>
+        <div class="field-row">
+          <input type="text" id="acl-key" placeholder="app/stream (e.g. live/cam1)" style="max-width:240px;" />
+          <input type="text" id="acl-token" placeholder="publish token" style="max-width:260px;" />
+          <button class="btn primary" onclick="saveAcl()"><i class="fa-solid fa-plus"></i> Add / Update ACL</button>
+        </div>
+        <table>
+          <thead>
+            <tr><th>Stream Key</th><th>Token</th><th>Publish</th><th>Play</th></tr>
+          </thead>
+          <tbody id="acl-tbody">
+            <tr><td colspan="4" style="color:var(--muted); text-align:center;">No ACL rules configured</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Play Link Token Auth</div>
+            <div class="section-desc">Protect playback URLs with SHA-256 expiring tokens (?token=&amp;exp= or /{app}/{token}/{exp}/{id}/{ext})</div>
+          </div>
+          <button class="btn primary" onclick="saveTokenConfig()"><i class="fa-solid fa-floppy-disk"></i> Save Token Policy</button>
+        </div>
+        <div class="field-row" style="margin-bottom:12px;">
+          <label class="check-row"><input type="checkbox" id="tok-enabled" /> Enable Play Token Protection</label>
+          <label class="check-row"><input type="checkbox" id="tok-lock-fmt" checked /> Lock Output Format (hls / llhls / dash / flv)</label>
+          <label class="check-row"><input type="checkbox" id="tok-bind-ip" /> Bind Token to Client IP</label>
+        </div>
+        <div class="form-grid" style="margin-bottom:12px;">
+          <div class="form-field">
+            <label>Secret Key</label>
+            <input type="text" id="tok-secret" placeholder="Enter shared secret key" />
+            <span class="form-hint">Formula: SHA256(&quot;&lt;secret&gt;:&lt;id&gt;:&lt;exp&gt;[:&lt;ext&gt;][:&lt;ip&gt;]&quot;)</span>
+          </div>
+          <div class="form-field">
+            <label>Quick Link Generator (App / Stream / Format / TTL sec)</label>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <input type="text" id="tok-gen-app" value="live" style="width:72px;" />
+              <input type="text" id="tok-gen-stream" value="stream1" style="width:120px;" />
+              <select id="tok-gen-fmt" style="width:92px;">
+                <option value="hls">hls</option>
+                <option value="llhls">llhls</option>
+                <option value="dash">dash</option>
+                <option value="flv">flv</option>
+              </select>
+              <input type="number" id="tok-gen-ttl" value="3600" min="10" style="width:82px;" />
+              <button class="btn" type="button" onclick="signTestToken()"><i class="fa-solid fa-wand-magic-sparkles"></i> Sign</button>
+            </div>
+          </div>
+        </div>
+        <div class="field-row" id="tok-gen-out" style="display:none;">
+          <input type="text" id="tok-out-query" readonly style="flex:1;" placeholder="Query URL" />
+          <button class="btn sm" type="button" onclick="copyText(location.origin + document.getElementById('tok-out-query').value)">Copy ?token</button>
+          <input type="text" id="tok-out-path" readonly style="flex:1;" placeholder="Path URL" />
+          <button class="btn sm" type="button" onclick="copyText(location.origin + document.getElementById('tok-out-path').value)">Copy /app/token/...</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">CORS Policy (Access-Control-Allow-Origin)</div>
+            <div class="section-desc">Leave empty for wildcard (*), or specify allowed origins/hosts (comma-separated)</div>
+          </div>
+          <button class="btn primary" onclick="saveCorsConfig()"><i class="fa-solid fa-floppy-disk"></i> Apply CORS</button>
+        </div>
+        <div class="form-field">
+          <label>Allowed Origins / Hosts</label>
+          <input type="text" id="cors-origins" placeholder="Empty = * (e.g. https://player.example.com, example.com)" />
+          <span class="form-hint">If empty, returns Access-Control-Allow-Origin: *. If set, returns the matched origin or configured host.</span>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 4: RTMP WATCHDOG & NGINX LOGS -->
+    <div id="tab-system" class="tab-pane">
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">HLS &amp; DASH Segment Settings</div>
+            <div class="section-desc">Configure segment duration, playlist window, and time-based .ts naming (like nginx-rtmp hls_fragment_naming system)</div>
+          </div>
+          <button class="btn primary" onclick="saveHlsConfig()"><i class="fa-solid fa-floppy-disk"></i> Apply HLS Config</button>
+        </div>
+        <div style="margin-bottom:14px;">
+          <label class="check-row">
+            <input type="checkbox" id="hls-time-naming" checked />
+            <span>Time-Based Segment Naming (<code>{timestamp_ms}.ts</code> instead of <code>seg_N.ts</code>)</span>
+          </label>
+        </div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label>Segment Duration (ms)</label>
+            <input type="number" id="hls-seg-ms" value="4000" min="1000" max="60000" step="500" />
+            <span class="form-hint">Target duration per HLS/DASH segment (default 4000 ms)</span>
+          </div>
+          <div class="form-field">
+            <label>LL-HLS Part Target (ms)</label>
+            <input type="number" id="hls-part-ms" value="333" min="100" max="2000" />
+            <span class="form-hint">Target duration per LL-HLS partial segment (default 333 ms)</span>
+          </div>
+          <div class="form-field">
+            <label>Playlist Window (segments)</label>
+            <input type="number" id="hls-window" value="6" min="3" max="60" />
+            <span class="form-hint">Number of segments kept in live playlists</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">RTMP Connection Watchdog</div>
+            <div class="section-desc">Automatically disconnect TCP sockets that fail to send RTMP connect/handshake or go idle</div>
+          </div>
+          <button class="btn primary" onclick="saveRtmpConfig()"><i class="fa-solid fa-check"></i> Apply Watchdog</button>
+        </div>
+        <div class="form-grid">
+          <div class="form-field">
+            <label>RTMP Connect Timeout (ms)</label>
+            <input type="number" id="rtmp-connect-ms" value="10000" min="1000" max="120000" />
+            <span class="form-hint">Disconnect if no RTMP handshake/connect is received (default 10000 ms)</span>
+          </div>
+          <div class="form-field">
+            <label>RTMP Media Idle Timeout (ms)</label>
+            <input type="number" id="rtmp-idle-ms" value="15000" min="2000" max="300000" />
+            <span class="form-hint">Disconnect if no new RTMP packets arrive within this window (default 15000 ms)</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title">NGINX Worker &amp; Error Logs</div>
+            <div class="section-desc">Validate nginx.conf, issue SIGHUP reload, and inspect live error.log tail</div>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button class="btn" onclick="loadLogs()"><i class="fa-solid fa-rotate"></i> Refresh Logs</button>
+            <button class="btn" onclick="nginxAction('validate')"><i class="fa-solid fa-clipboard-check"></i> nginx -t</button>
+            <button class="btn primary" onclick="nginxAction('reload')"><i class="fa-solid fa-arrows-rotate"></i> Reload (SIGHUP)</button>
+          </div>
+        </div>
+        <pre class="logbox" id="nginx-logs">Loading NGINX logs...</pre>
+      </section>
+    </div>
+    <!-- TAB 5: ACCOUNT -->
+    <div id="tab-account" class="tab-pane">
+      <section class="card" style="max-width:520px;">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Change Username / Password</div>
+            <div class="section-desc">Saved as plain text in auth.json on the server</div>
+          </div>
+        </div>
+        <div class="form-field" style="margin-bottom:12px;"><label>Current Username</label><input type="text" id="acc-cur-user" autocomplete="username" /></div>
+        <div class="form-field" style="margin-bottom:12px;"><label>Current Password</label><input type="password" id="acc-cur-pass" autocomplete="current-password" /></div>
+        <div class="form-field" style="margin-bottom:12px;"><label>New Username</label><input type="text" id="acc-new-user" /></div>
+        <div class="form-field" style="margin-bottom:12px;"><label>New Password (min 4 chars)</label><input type="password" id="acc-new-pass" autocomplete="new-password" /></div>
+        <div id="acc-err" style="color:var(--rose); font-size:12px; min-height:16px; margin-bottom:8px;"></div>
+        <button class="btn primary" onclick="saveAccount()"><i class="fa-solid fa-floppy-disk"></i> Save Account</button>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div id="toast"></div>
+
+<!-- Login Modal (same page as the panel) -->
+<div class="modal-backdrop" id="login-modal">
+  <form class="modal-card" onsubmit="return doLogin(event)">
+    <div style="display:flex; align-items:center; gap:12px;">
+      <div class="sb-logo" style="width:40px; height:40px; font-size:18px; border-radius:10px;"><i class="fa-solid fa-tower-broadcast"></i></div>
+      <div>
+        <div class="section-title" style="font-size:16px;">Sign in</div>
+        <div style="color:var(--muted); font-size:12px;">Kubo Media control panel</div>
+      </div>
+    </div>
+    <div class="form-field"><label><i class="fa-solid fa-user"></i> Username</label><input type="text" id="login-user" autocomplete="username" required /></div>
+    <div class="form-field"><label><i class="fa-solid fa-lock"></i> Password</label>
+      <div style="position:relative;">
+        <input type="password" id="login-pass" autocomplete="current-password" required style="padding-right:36px;" />
+        <button type="button" onclick="toggleLoginPw()" style="position:absolute; right:4px; top:3px; border:none; background:none; color:#94a3b8; cursor:pointer; padding:5px 8px;"><i class="fa-solid fa-eye" id="login-eye"></i></button>
+      </div>
+    </div>
+    <div id="login-err" style="color:var(--rose); font-size:12px; min-height:16px;"></div>
+    <button class="btn primary" id="login-btn" type="submit" style="padding:10px;"><i class="fa-solid fa-right-to-bracket"></i> Sign in</button>
+  </form>
+</div>
+
+<!-- Initial Admin Setup Modal -->
+<div class="modal-backdrop" id="setup-modal">
+  <div class="modal-card">
+    <div class="section-title" style="font-size:16px;">Initial Admin Setup</div>
+    <div style="color:var(--muted); font-size:12px;">Create the administrator account for HTTP Basic Auth. This endpoint locks permanently after setup.</div>
+    <div class="form-field"><label>Username</label><input type="text" id="setup-user" value="admin" /></div>
+    <div class="form-field"><label>Password</label><input type="password" id="setup-pass" placeholder="Minimum 4 characters" /></div>
+    <div class="form-field"><label>Confirm Password</label><input type="password" id="setup-pass2" placeholder="Repeat password" /></div>
+    <div id="setup-err" style="color:var(--rose); font-size:11px; min-height:16px;"></div>
+    <button class="btn primary" style="padding:9px;" onclick="submitInitialSetup()">Initialize Admin Account</button>
+  </div>
+</div>
+
+<script src="/panel/panel.js"></script>
+</body>
+</html>

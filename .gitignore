@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+*.so
+*.dll
+*.exe
+*.a
+*.lib
+*.pdb
+*.key
+*.bak
+auth.json
+*_config.json
+acls.json
+dvr/
+.DS_Store
+Thumbs.db

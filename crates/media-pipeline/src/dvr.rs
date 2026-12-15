@@ -1,0 +1,767 @@
+//! Hourly Matroska (`.mkv`) + Binary Index (`.idx`) DVR & Timeshift Engine.
+//! - Writes playable EBML `.mkv` files per hour: `<data_dir>/dvr/{app}/{stream}/{YYYY}/{MM}/{DD}/{YYYY-MM-DD}_{HH}-00-00.mkv`
+//! - Writes compact 33-byte binary `.idx` records per GOP for instant RAM recovery (`recover_from_disk()`).
+//! - Serves DVR Catchup VOD (`index_{start}_{stop}.m3u8`), Timeshift Live (`index_{offset_sec}.m3u8`),
+//!   and on-the-fly fMP4 archive fragments (`/archive/{app}/{stream}/gop_{gop_seq}.m4s`).
+
+use crate::fmp4::{build_media_fragment, Fmp4Sample};
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+const IDX_RECORD_SIZE: usize = 33;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DvrConfig {
+    pub enabled: bool,
+    pub primary_dir: Option<PathBuf>,
+    pub backup_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub cache_max_mb: usize,
+    pub retention_hours: u64,
+    pub max_disk_gb: f64,
+    pub timeshift_window_gops: usize,
+}
+
+impl Default for DvrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            primary_dir: None,
+            backup_dir: None,
+            cache_dir: None,
+            cache_max_mb: 256,
+            retention_hours: 72,
+            max_disk_gb: 100.0,
+            timeshift_window_gops: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GopEntry {
+    pub gop_seq: u64,
+    pub start_epoch_ms: u64,
+    pub duration_ms: u32,
+    pub byte_offset: u64,
+    pub byte_len: u32,
+    pub discontinuity: bool,
+    pub mkv_path: PathBuf,
+}
+
+pub struct DvrEngine {
+    pub app: String,
+    pub stream: String,
+    pub data_dir: PathBuf,
+    pub config: DvrConfig,
+    /// Ordered by `start_epoch_ms`
+    timeline: BTreeMap<u64, GopEntry>,
+    seq_index: HashMap<u64, u64>,
+    next_gop_seq: u64,
+    current_hour_key: Option<(i32, u32, u32, u32)>,
+    current_mkv_path: Option<PathBuf>,
+    current_mkv_file: Option<File>,
+    current_idx_file: Option<File>,
+    current_backup_mkv_file: Option<File>,
+    current_backup_idx_file: Option<File>,
+    current_mkv_offset: u64,
+    last_gop_end_ms: Option<u64>,
+    ram_cache: std::collections::HashMap<u64, Bytes>,
+    ram_cache_order: std::collections::VecDeque<u64>,
+    ram_cache_bytes: usize,
+}
+
+impl DvrEngine {
+    pub fn new(app: impl Into<String>, stream: impl Into<String>, data_dir: PathBuf) -> Self {
+        Self {
+            app: app.into(),
+            stream: stream.into(),
+            data_dir,
+            config: DvrConfig::default(),
+            timeline: BTreeMap::new(),
+            seq_index: HashMap::new(),
+            next_gop_seq: 1,
+            current_hour_key: None,
+            current_mkv_path: None,
+            current_mkv_file: None,
+            current_idx_file: None,
+            current_backup_mkv_file: None,
+            current_backup_idx_file: None,
+            current_mkv_offset: 0,
+            last_gop_end_ms: None,
+            ram_cache: std::collections::HashMap::new(),
+            ram_cache_order: std::collections::VecDeque::new(),
+            ram_cache_bytes: 0,
+        }
+    }
+
+    pub fn base_stream_dir(&self) -> PathBuf {
+        let root = self
+            .config
+            .primary_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("dvr"));
+        root.join(&self.app).join(&self.stream)
+    }
+
+    pub fn backup_stream_dir(&self) -> Option<PathBuf> {
+        self.config
+            .backup_dir
+            .as_ref()
+            .map(|b| b.join(&self.app).join(&self.stream))
+    }
+
+    /// Writes a completed GOP as an EBML `Cluster` into the hourly `.mkv` file
+    /// and appends its 33-byte binary record into the `.idx` file (plus backup_dir mirror if configured).
+    pub fn write_gop(&mut self, start_epoch_ms: u64, duration_ms: u32, samples: &[Fmp4Sample]) {
+        if !self.config.enabled || samples.is_empty() {
+            return;
+        }
+        let hour_key = epoch_ms_to_utc_ymdh(start_epoch_ms);
+        if self.current_hour_key != Some(hour_key) {
+            let _ = self.rotate_hourly_files(hour_key);
+        }
+
+        let gop_seq = self.next_gop_seq;
+        self.next_gop_seq += 1;
+
+        let discontinuity = self
+            .last_gop_end_ms
+            .map(|prev_end| start_epoch_ms.saturating_sub(prev_end) > 500)
+            .unwrap_or(false);
+        self.last_gop_end_ms = Some(start_epoch_ms + duration_ms as u64);
+
+        let cluster = build_ebml_cluster(start_epoch_ms, samples);
+        let byte_offset = self.current_mkv_offset;
+        let byte_len = cluster.len() as u32;
+
+        if let Some(mkv) = &mut self.current_mkv_file {
+            if mkv.write_all(&cluster).is_ok() {
+                let _ = mkv.flush();
+                self.current_mkv_offset += byte_len as u64;
+            }
+        }
+        if let Some(b_mkv) = &mut self.current_backup_mkv_file {
+            let _ = b_mkv.write_all(&cluster);
+            let _ = b_mkv.flush();
+        }
+
+        let rec = encode_idx_record(
+            gop_seq,
+            start_epoch_ms,
+            duration_ms,
+            byte_offset,
+            byte_len,
+            discontinuity,
+        );
+        if let Some(idx) = &mut self.current_idx_file {
+            let _ = idx.write_all(&rec);
+            let _ = idx.flush();
+        }
+        if let Some(b_idx) = &mut self.current_backup_idx_file {
+            let _ = b_idx.write_all(&rec);
+            let _ = b_idx.flush();
+        }
+
+        if let Some(mkv_path) = &self.current_mkv_path {
+            let entry = GopEntry {
+                gop_seq,
+                start_epoch_ms,
+                duration_ms,
+                byte_offset,
+                byte_len,
+                discontinuity,
+                mkv_path: mkv_path.clone(),
+            };
+            self.seq_index.insert(gop_seq, start_epoch_ms);
+            self.timeline.insert(start_epoch_ms, entry);
+        }
+    }
+
+    fn rotate_hourly_files(&mut self, (y, m, d, h): (i32, u32, u32, u32)) -> std::io::Result<()> {
+        let dir = self
+            .base_stream_dir()
+            .join(format!("{y:04}"))
+            .join(format!("{m:02}"))
+            .join(format!("{d:02}"));
+        std::fs::create_dir_all(&dir)?;
+
+        let stem = format!("{y:04}-{m:02}-{d:02}_{h:02}-00-00");
+        let mkv_path = dir.join(format!("{stem}.mkv"));
+        let idx_path = dir.join(format!("{stem}.idx"));
+
+        let mkv_exists = mkv_path.exists() && std::fs::metadata(&mkv_path)?.len() > 0;
+        let mut mkv = OpenOptions::new().create(true).append(true).open(&mkv_path)?;
+        if !mkv_exists {
+            let hdr = build_ebml_mkv_header();
+            mkv.write_all(&hdr)?;
+            mkv.flush()?;
+            self.current_mkv_offset = hdr.len() as u64;
+        } else {
+            self.current_mkv_offset = std::fs::metadata(&mkv_path)?.len();
+        }
+
+        let idx = OpenOptions::new().create(true).append(true).open(&idx_path)?;
+
+        // Mirror to backup_dir if configured
+        self.current_backup_mkv_file = None;
+        self.current_backup_idx_file = None;
+        if let Some(b_root) = self.backup_stream_dir() {
+            let b_dir = b_root
+                .join(format!("{y:04}"))
+                .join(format!("{m:02}"))
+                .join(format!("{d:02}"));
+            if std::fs::create_dir_all(&b_dir).is_ok() {
+                let b_mkv_path = b_dir.join(format!("{stem}.mkv"));
+                let b_idx_path = b_dir.join(format!("{stem}.idx"));
+                let b_exists = b_mkv_path.exists()
+                    && std::fs::metadata(&b_mkv_path).map(|m| m.len() > 0).unwrap_or(false);
+                if let Ok(mut b_mkv) = OpenOptions::new().create(true).append(true).open(&b_mkv_path) {
+                    if !b_exists {
+                        let _ = b_mkv.write_all(&build_ebml_mkv_header());
+                        let _ = b_mkv.flush();
+                    }
+                    self.current_backup_mkv_file = Some(b_mkv);
+                }
+                if let Ok(b_idx) = OpenOptions::new().create(true).append(true).open(&b_idx_path) {
+                    self.current_backup_idx_file = Some(b_idx);
+                }
+            }
+        }
+
+        self.current_hour_key = Some((y, m, d, h));
+        self.current_mkv_path = Some(mkv_path);
+        self.current_mkv_file = Some(mkv);
+        self.current_idx_file = Some(idx);
+        Ok(())
+    }
+
+    /// Recovers timeline from compact `.idx` files on disk without reading `.mkv` media bytes.
+    pub fn recover_from_disk(&mut self) -> usize {
+        self.timeline.clear();
+        self.seq_index.clear();
+        if !self.config.enabled {
+            return 0;
+        }
+        let root = self.base_stream_dir();
+        if !root.exists() {
+            return 0;
+        }
+
+        let mut idx_files = Vec::new();
+        collect_idx_files(&root, &mut idx_files);
+        idx_files.sort();
+
+        let mut max_seq = 0u64;
+        for idx_path in idx_files {
+            let mkv_path = idx_path.with_extension("mkv");
+            if let Ok(bytes) = std::fs::read(&idx_path) {
+                for chunk in bytes.chunks_exact(IDX_RECORD_SIZE) {
+                    if let Some(entry) = decode_idx_record(chunk, mkv_path.clone()) {
+                        max_seq = max_seq.max(entry.gop_seq);
+                        self.seq_index.insert(entry.gop_seq, entry.start_epoch_ms);
+                        self.timeline.insert(entry.start_epoch_ms, entry);
+                    }
+                }
+            }
+        }
+        self.next_gop_seq = max_seq + 1;
+        self.timeline.len()
+    }
+
+    pub fn gop_count(&self) -> usize {
+        self.timeline.len()
+    }
+
+    pub fn time_bounds_sec(&self) -> Option<(u64, u64)> {
+        let first = self.timeline.values().next()?;
+        let last = self.timeline.values().next_back()?;
+        Some((
+            first.start_epoch_ms / 1000,
+            (last.start_epoch_ms + last.duration_ms as u64) / 1000,
+        ))
+    }
+
+    /// DVR Catchup VOD (`GET /dvr/{app}/{stream}/index_{start}_{stop}.m3u8`).
+    /// Accepts epoch seconds or milliseconds (auto-normalized: < 10_000_000_000 => seconds).
+    pub fn build_vod_playlist(&self, start_raw: u64, stop_raw: u64) -> Option<String> {
+        if !self.config.enabled {
+            return None;
+        }
+        let start_ms = if start_raw < 10_000_000_000 { start_raw * 1000 } else { start_raw };
+        let stop_ms = if stop_raw < 10_000_000_000 { stop_raw * 1000 } else { stop_raw };
+        if stop_ms < start_ms || self.timeline.is_empty() {
+            return None;
+        }
+
+        // Snap back to nearest IDR keyframe at or before start_ms
+        let effective_start = self
+            .timeline
+            .range(..=start_ms)
+            .next_back()
+            .map(|(k, _)| *k)
+            .unwrap_or(start_ms);
+
+        let matched: Vec<&GopEntry> = self
+            .timeline
+            .range(effective_start..=stop_ms)
+            .map(|(_, v)| v)
+            .collect();
+
+        if matched.is_empty() {
+            return None;
+        }
+
+        let max_dur = matched
+            .iter()
+            .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
+            .max()
+            .unwrap_or(4)
+            .max(1);
+
+        let mut out = String::with_capacity(1024);
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
+        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", matched[0].gop_seq));
+        out.push_str(&format!("#EXT-X-MAP:URI=\"/hls/{}/{}/init.mp4\"\n", self.app, self.stream));
+
+        let mut prev_end: Option<u64> = None;
+        for g in matched {
+            let gap = prev_end
+                .map(|pe| g.start_epoch_ms.saturating_sub(pe) > 500)
+                .unwrap_or(false);
+            if g.discontinuity || gap {
+                out.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
+            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
+            prev_end = Some(g.start_epoch_ms + g.duration_ms as u64);
+        }
+
+        out.push_str("#EXT-X-ENDLIST\n");
+        Some(out)
+    }
+
+    /// Timeshift Live (`GET /timeshift/{app}/{stream}/index_{offset_sec}.m3u8`).
+    /// Sliding window of the latest `timeshift_window_gops` GOPs ending before `now_ms - offset_sec * 1000`.
+    pub fn build_timeshift_playlist(&self, now_ms: u64, offset_sec: u64) -> Option<String> {
+        if !self.config.enabled {
+            return None;
+        }
+        let virtual_now_ms = now_ms.saturating_sub(offset_sec * 1000);
+        let win_count = self.config.timeshift_window_gops.max(2);
+        let candidates: Vec<&GopEntry> = self
+            .timeline
+            .range(..=virtual_now_ms)
+            .rev()
+            .take(win_count)
+            .map(|(_, v)| v)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let window: Vec<&GopEntry> = candidates.into_iter().rev().collect();
+        let max_dur = window
+            .iter()
+            .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
+            .max()
+            .unwrap_or(4)
+            .max(1);
+
+        let mut out = String::with_capacity(1024);
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
+        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", window[0].gop_seq));
+        out.push_str(&format!("#EXT-X-MAP:URI=\"/hls/{}/{}/init.mp4\"\n", self.app, self.stream));
+
+        for g in window {
+            if g.discontinuity {
+                out.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
+            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
+        }
+
+        Some(out)
+    }
+
+    /// Reads a GOP Cluster from `.mkv` via `.idx` offset (with RAM/Disk cache + backup_dir fallback)
+    /// and packages it on-the-fly as fMP4 (`moof`+`mdat`).
+    pub fn read_archive_gop_fmp4(&mut self, gop_seq: u64) -> Option<Bytes> {
+        if !self.config.enabled {
+            return None;
+        }
+        if let Some(cached) = self.ram_cache.get(&gop_seq) {
+            return Some(cached.clone());
+        }
+        if let Some(c_dir) = &self.config.cache_dir {
+            let c_path = c_dir.join(format!("{}_{}_gop_{}.m4s", self.app, self.stream, gop_seq));
+            if let Ok(bytes) = std::fs::read(&c_path) {
+                let b = Bytes::from(bytes);
+                self.insert_ram_cache(gop_seq, b.clone());
+                return Some(b);
+            }
+        }
+
+        let start_ms = *self.seq_index.get(&gop_seq)?;
+        let entry = self.timeline.get(&start_ms)?.clone();
+        let mut f = File::open(&entry.mkv_path).or_else(|_| {
+            // Fallback to backup_dir if primary .mkv is missing
+            let b_root = self.backup_stream_dir().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no backup"))?;
+            let (y, m, d, h) = epoch_ms_to_utc_ymdh(entry.start_epoch_ms);
+            let b_path = b_root
+                .join(format!("{y:04}"))
+                .join(format!("{m:02}"))
+                .join(format!("{d:02}"))
+                .join(format!("{y:04}-{m:02}-{d:02}_{h:02}-00-00.mkv"));
+            File::open(b_path)
+        }).ok()?;
+        f.seek(SeekFrom::Start(entry.byte_offset)).ok()?;
+        let mut cluster_buf = vec![0u8; entry.byte_len as usize];
+        f.read_exact(&mut cluster_buf).ok()?;
+
+        let frames = parse_ebml_cluster_frames(&cluster_buf);
+        let samples: Vec<Fmp4Sample> = frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, (is_kf, payload))| Fmp4Sample {
+                duration_ms: (entry.duration_ms / 1).max(33),
+                is_keyframe: i == 0 || is_kf,
+                is_bframe: false,
+                cts_offset: 0,
+                data: payload,
+            })
+            .collect();
+
+        if samples.is_empty() {
+            return None;
+        }
+        let frag = build_media_fragment(gop_seq as u32, entry.start_epoch_ms, &samples);
+        self.insert_ram_cache(gop_seq, frag.clone());
+        if let Some(c_dir) = &self.config.cache_dir {
+            let _ = std::fs::create_dir_all(c_dir);
+            let c_path = c_dir.join(format!("{}_{}_gop_{}.m4s", self.app, self.stream, gop_seq));
+            let _ = std::fs::write(c_path, &frag);
+        }
+        Some(frag)
+    }
+
+    fn insert_ram_cache(&mut self, gop_seq: u64, data: Bytes) {
+        let max_bytes = self.config.cache_max_mb * 1024 * 1024;
+        if max_bytes == 0 {
+            return;
+        }
+        self.ram_cache_bytes += data.len();
+        self.ram_cache.insert(gop_seq, data);
+        self.ram_cache_order.push_back(gop_seq);
+        while self.ram_cache_bytes > max_bytes {
+            if let Some(old_seq) = self.ram_cache_order.pop_front() {
+                if let Some(old_data) = self.ram_cache.remove(&old_seq) {
+                    self.ram_cache_bytes = self.ram_cache_bytes.saturating_sub(old_data.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Directory-based Garbage Collector: deletes oldest `{DD}` / `{HH}` folders when exceeding
+    /// `retention_hours` or `max_disk_gb`.
+    pub fn run_gc(&mut self, now_ms: u64) -> usize {
+        let retention_ms = self.config.retention_hours * 3600 * 1000;
+        let cutoff_ms = now_ms.saturating_sub(retention_ms);
+        let mut removed = 0usize;
+
+        // 1. Prune expired entries from RAM timeline
+        let expired_keys: Vec<u64> = self
+            .timeline
+            .range(..cutoff_ms)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired_keys {
+            if let Some(e) = self.timeline.remove(&k) {
+                self.seq_index.remove(&e.gop_seq);
+            }
+        }
+
+        // 2. Prune oldest day directories if disk usage exceeds max_disk_gb
+        let root = self.base_stream_dir();
+        let max_bytes = (self.config.max_disk_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        let mut total_bytes = dir_size_bytes(&root);
+        if total_bytes > max_bytes {
+            let mut day_dirs = collect_day_dirs(&root);
+            day_dirs.sort();
+            for d in day_dirs {
+                if total_bytes <= max_bytes {
+                    break;
+                }
+                let sz = dir_size_bytes(&d);
+                if std::fs::remove_dir_all(&d).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(sz);
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+}
+
+pub fn parse_dvr_index_filename(filename: &str) -> Option<(u64, u64)> {
+    let inner = filename.strip_prefix("index_")?.strip_suffix(".m3u8")?;
+    let mut parts = inner.split('_');
+    let start: u64 = parts.next()?.parse().ok()?;
+    let stop: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || stop < start {
+        return None;
+    }
+    Some((start, stop))
+}
+
+pub fn parse_timeshift_filename(filename: &str) -> Option<u64> {
+    let inner = filename.strip_prefix("index_")?.strip_suffix(".m3u8")?;
+    if inner.contains('_') {
+        return None;
+    }
+    inner.parse::<u64>().ok()
+}
+
+// --- EBML / Matroska Helpers ---
+
+fn write_vint_size(out: &mut BytesMut, val: usize) {
+    if val < 0x7F {
+        out.put_u8(0x80 | (val as u8));
+    } else if val < 0x3FFF {
+        out.put_u16(0x4000 | (val as u16));
+    } else if val < 0x1F_FFFF {
+        let v = 0x20_0000 | (val as u32);
+        out.put_u8(((v >> 16) & 0xFF) as u8);
+        out.put_u8(((v >> 8) & 0xFF) as u8);
+        out.put_u8((v & 0xFF) as u8);
+    } else {
+        out.put_u32(0x1000_0000 | (val as u32));
+    }
+}
+
+fn build_ebml_mkv_header() -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(128);
+    // EBML Header (0x1A45DFA3)
+    let mut ebml_body = BytesMut::new();
+    ebml_body.extend_from_slice(&[0x42, 0x86, 0x81, 0x01]); // EBMLVersion = 1
+    ebml_body.extend_from_slice(&[0x42, 0xF7, 0x81, 0x01]); // EBMLReadVersion = 1
+    ebml_body.extend_from_slice(&[0x42, 0xF2, 0x81, 0x04]); // MaxIDLength = 4
+    ebml_body.extend_from_slice(&[0x42, 0xF3, 0x81, 0x08]); // MaxSizeLength = 8
+    ebml_body.extend_from_slice(&[0x42, 0x82, 0x88]);
+    ebml_body.extend_from_slice(b"matroska");
+    ebml_body.extend_from_slice(&[0x42, 0x87, 0x81, 0x04]); // DocTypeVersion = 4
+    ebml_body.extend_from_slice(&[0x42, 0x85, 0x81, 0x02]); // DocTypeReadVersion = 2
+
+    out.extend_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+    write_vint_size(&mut out, ebml_body.len());
+    out.extend_from_slice(&ebml_body);
+
+    // Segment (0x18538067) with unknown size (0x01FFFFFFFFFFFFFF) for live append & seek
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+    // Tracks (0x1654AE6B) -> TrackEntry (0xAE) for Track 1 Video
+    let mut track_entry = BytesMut::new();
+    track_entry.extend_from_slice(&[0xD7, 0x81, 0x01]); // TrackNumber = 1
+    track_entry.extend_from_slice(&[0x73, 0xC5, 0x81, 0x01]); // TrackUID = 1
+    track_entry.extend_from_slice(&[0x83, 0x81, 0x01]); // TrackType = 1 (Video)
+    track_entry.extend_from_slice(&[0x86, 0x8F]);
+    track_entry.extend_from_slice(b"V_MPEG4/ISO/AVC");
+
+    let mut tracks_body = BytesMut::new();
+    tracks_body.put_u8(0xAE);
+    write_vint_size(&mut tracks_body, track_entry.len());
+    tracks_body.extend_from_slice(&track_entry);
+
+    out.extend_from_slice(&[0x16, 0x54, 0xAE, 0x6B]);
+    write_vint_size(&mut out, tracks_body.len());
+    out.extend_from_slice(&tracks_body);
+
+    out.to_vec()
+}
+
+fn build_ebml_cluster(cluster_timecode_ms: u64, samples: &[Fmp4Sample]) -> Vec<u8> {
+    let mut body = BytesMut::with_capacity(4096);
+    // Cluster Timecode (0xE7)
+    body.put_u8(0xE7);
+    body.put_u8(0x88); // 8-byte uint
+    body.put_u64(cluster_timecode_ms);
+
+    let mut rel_ts: i16 = 0;
+    for s in samples {
+        // SimpleBlock (0xA3): track(0x81) + rel_time(i16) + flags(0x80 if keyframe) + payload
+        let block_len = 4 + s.data.len();
+        body.put_u8(0xA3);
+        write_vint_size(&mut body, block_len);
+        body.put_u8(0x81); // Track 1
+        body.put_i16(rel_ts);
+        body.put_u8(if s.is_keyframe { 0x80 } else { 0x00 });
+        body.extend_from_slice(&s.data);
+        rel_ts = rel_ts.saturating_add(s.duration_ms as i16);
+    }
+
+    let mut out = BytesMut::with_capacity(8 + body.len());
+    out.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75]);
+    write_vint_size(&mut out, body.len());
+    out.extend_from_slice(&body);
+    out.to_vec()
+}
+
+fn parse_ebml_cluster_frames(cluster: &[u8]) -> Vec<(bool, Bytes)> {
+    let mut frames = Vec::new();
+    // Search for SimpleBlock (0xA3) inside cluster after Cluster header + Timecode
+    let mut pos = 0usize;
+    if cluster.len() < 16 || &cluster[0..4] != &[0x1F, 0x43, 0xB6, 0x75] {
+        return frames;
+    }
+    pos += 4;
+    let (_, sz_len) = read_vint(&cluster[pos..]);
+    pos += sz_len;
+    // Skip Timecode (0xE7 0x88 <8 bytes>)
+    if pos + 10 <= cluster.len() && cluster[pos] == 0xE7 && cluster[pos + 1] == 0x88 {
+        pos += 10;
+    }
+    while pos < cluster.len() {
+        if cluster[pos] != 0xA3 {
+            break;
+        }
+        pos += 1;
+        let (blk_len, len_bytes) = read_vint(&cluster[pos..]);
+        pos += len_bytes;
+        if blk_len < 4 || pos + blk_len > cluster.len() {
+            break;
+        }
+        let is_kf = (cluster[pos + 3] & 0x80) != 0;
+        let payload = Bytes::copy_from_slice(&cluster[pos + 4..pos + blk_len]);
+        frames.push((is_kf, payload));
+        pos += blk_len;
+    }
+    frames
+}
+
+fn read_vint(b: &[u8]) -> (usize, usize) {
+    if b.is_empty() {
+        return (0, 0);
+    }
+    let first = b[0];
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || len > b.len() {
+        return (0, 1);
+    }
+    let mask = 0xFFu8 >> len;
+    let mut val = (first & mask) as usize;
+    for i in 1..len {
+        val = (val << 8) | (b[i] as usize);
+    }
+    (val, len)
+}
+
+fn encode_idx_record(
+    gop_seq: u64,
+    start_epoch_ms: u64,
+    duration_ms: u32,
+    byte_offset: u64,
+    byte_len: u32,
+    discontinuity: bool,
+) -> [u8; IDX_RECORD_SIZE] {
+    let mut buf = [0u8; IDX_RECORD_SIZE];
+    buf[0..8].copy_from_slice(&gop_seq.to_le_bytes());
+    buf[8..16].copy_from_slice(&start_epoch_ms.to_le_bytes());
+    buf[16..20].copy_from_slice(&duration_ms.to_le_bytes());
+    buf[20..28].copy_from_slice(&byte_offset.to_le_bytes());
+    buf[28..32].copy_from_slice(&byte_len.to_le_bytes());
+    buf[32] = if discontinuity { 1 } else { 0 };
+    buf
+}
+
+fn decode_idx_record(b: &[u8], mkv_path: PathBuf) -> Option<GopEntry> {
+    if b.len() < IDX_RECORD_SIZE {
+        return None;
+    }
+    Some(GopEntry {
+        gop_seq: u64::from_le_bytes(b[0..8].try_into().ok()?),
+        start_epoch_ms: u64::from_le_bytes(b[8..16].try_into().ok()?),
+        duration_ms: u32::from_le_bytes(b[16..20].try_into().ok()?),
+        byte_offset: u64::from_le_bytes(b[20..28].try_into().ok()?),
+        byte_len: u32::from_le_bytes(b[28..32].try_into().ok()?),
+        discontinuity: b[32] != 0,
+        mkv_path,
+    })
+}
+
+fn epoch_ms_to_utc_ymdh(epoch_ms: u64) -> (i32, u32, u32, u32) {
+    let secs = (epoch_ms / 1000) as i64;
+    let days = secs.div_euclid(86400);
+    let rem_secs = secs.rem_euclid(86400) as u32;
+    let hour = rem_secs / 3600;
+
+    // Howard Hinnant civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i32 + (era as i32) * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour)
+}
+
+fn collect_idx_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_idx_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("idx") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn collect_day_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(years) = std::fs::read_dir(dir) {
+        for y in years.flatten() {
+            if y.path().is_dir() {
+                if let Ok(months) = std::fs::read_dir(y.path()) {
+                    for m in months.flatten() {
+                        if m.path().is_dir() {
+                            if let Ok(days) = std::fs::read_dir(m.path()) {
+                                for d in days.flatten() {
+                                    if d.path().is_dir() {
+                                        out.push(d.path());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = e.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}

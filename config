@@ -1,0 +1,18 @@
+ngx_addon_name=ngx_rtmp_rs_module
+
+echo " + building ngx_rtmp_rs Rust staticlib via cargo..."
+cargo build --release --manifest-path "$ngx_addon_dir/crates/ngx-rtmp-ffi/Cargo.toml" --features nginx-configure || exit 1
+
+NGX_RTMP_RS_LIB="$ngx_addon_dir/target/release/libngx_rtmp_rs.a -lpthread -ldl -lm"
+
+if [ -n "$ngx_module_link" ]; then
+    ngx_module_type=CORE
+    ngx_module_name=ngx_rtmp_rs_module
+    ngx_module_srcs="$ngx_addon_dir/ngx_rtmp_rs_shim.c"
+    ngx_module_libs="$NGX_RTMP_RS_LIB"
+    . auto/module
+else
+    CORE_MODULES="$CORE_MODULES ngx_rtmp_rs_module"
+    NGX_ADDON_SRCS="$NGX_ADDON_SRCS $ngx_addon_dir/ngx_rtmp_rs_shim.c"
+    CORE_LIBS="$CORE_LIBS $NGX_RTMP_RS_LIB"
+fi
