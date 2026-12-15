@@ -9,11 +9,17 @@ function showToast(msg) {
   setTimeout(() => el.classList.remove('show'), 2600);
 }
 
-function switchTab(name, btn) {
+function switchTab(name, btn, skipHash) {
+  const pane = document.getElementById('tab-' + name);
+  if (!pane) name = 'streams';
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-' + name).classList.add('active');
-  if (btn) btn.classList.add('active');
+  const activeBtn = btn || document.querySelector(`.nav-item[data-tab="${name}"]`);
+  if (activeBtn) activeBtn.classList.add('active');
+  if (!skipHash && window.location.hash !== `#/${name}`) {
+    window.location.hash = `#/${name}`;
+  }
   const titles = {
     streams: 'Media & Live Streams',
     dvr: 'DVR Storage, Cache & Timeshift',
@@ -24,6 +30,18 @@ function switchTab(name, btn) {
   };
   document.getElementById('page-title').textContent = titles[name] || 'Control Plane';
 }
+
+function syncTabFromHash() {
+  const raw = (window.location.hash || '').replace(/^#\/?/, '').split(/[/?]/)[0];
+  const valid = ['streams', 'dvr', 'security', 'system', 'relay', 'account'];
+  const tab = valid.includes(raw) ? raw : 'streams';
+  if (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/') {
+    window.history.replaceState(null, '', `#/${tab}`);
+  }
+  switchTab(tab, null, true);
+}
+
+window.addEventListener('hashchange', syncTabFromHash);
 
 function connectSse() {
   const es = new EventSource('/api/v1/stats/sse');
@@ -615,6 +633,8 @@ async function boot() {
     const s = await _fetch('/api/v1/session');
     if (!s.ok) { showLogin(); return; }
   } catch (_) { showLogin(); return; }
+  document.body.classList.remove('locked');
+  syncTabFromHash();
   loadDrmConfig();
   loadDvrConfig();
   loadHlsConfig();

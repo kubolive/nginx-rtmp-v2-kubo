@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
 <link rel="stylesheet" href="/panel/panel.css" />
 </head>
-<body>
+<body class="locked">
 
 <aside class="sidebar">
   <div class="sb-brand">
@@ -18,26 +18,26 @@
     </div>
   </div>
   <nav class="sb-nav">
-    <button class="nav-item active" onclick="switchTab('streams', this)">
+    <button class="nav-item active" data-tab="streams" onclick="switchTab('streams', this)">
       <span><i class="fa-solid fa-video fa-fw"></i>&nbsp; Media &amp; Streams</span>
       <span class="nav-pill" id="nav-stream-count">0</span>
     </button>
-    <button class="nav-item" onclick="switchTab('dvr', this)">
+    <button class="nav-item" data-tab="dvr" onclick="switchTab('dvr', this)">
       <span><i class="fa-solid fa-hard-drive fa-fw"></i>&nbsp; DVR &amp; Storage</span>
       <span class="nav-pill" id="nav-dvr-badge">ON</span>
     </button>
-    <button class="nav-item" onclick="switchTab('security', this)">
+    <button class="nav-item" data-tab="security" onclick="switchTab('security', this)">
       <span><i class="fa-solid fa-shield-halved fa-fw"></i>&nbsp; DRM &amp; Access ACL</span>
     </button>
-    <button class="nav-item" onclick="switchTab('system', this)">
+    <button class="nav-item" data-tab="system" onclick="switchTab('system', this)">
       <span><i class="fa-solid fa-heart-pulse fa-fw"></i>&nbsp; RTMP Watchdog &amp; Logs</span>
       <span class="nav-pill" id="nav-update-pill" style="display:none; background:#d97706;">NEW</span>
     </button>
-    <button class="nav-item" onclick="switchTab('relay', this)">
+    <button class="nav-item" data-tab="relay" onclick="switchTab('relay', this)">
       <span><i class="fa-solid fa-share-nodes fa-fw"></i>&nbsp; Relay (Pull / Push)</span>
       <span class="nav-pill" id="nav-relay-count">0</span>
     </button>
-    <button class="nav-item" onclick="switchTab('account', this)">
+    <button class="nav-item" data-tab="account" onclick="switchTab('account', this)">
       <span><i class="fa-solid fa-user-gear fa-fw"></i>&nbsp; Account</span>
     </button>
   </nav>
