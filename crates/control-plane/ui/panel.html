@@ -33,6 +33,10 @@
       <span><i class="fa-solid fa-heart-pulse fa-fw"></i>&nbsp; RTMP Watchdog &amp; Logs</span>
       <span class="nav-pill" id="nav-update-pill" style="display:none; background:#d97706;">NEW</span>
     </button>
+    <button class="nav-item" onclick="switchTab('relay', this)">
+      <span><i class="fa-solid fa-share-nodes fa-fw"></i>&nbsp; Relay (Pull / Push)</span>
+      <span class="nav-pill" id="nav-relay-count">0</span>
+    </button>
     <button class="nav-item" onclick="switchTab('account', this)">
       <span><i class="fa-solid fa-user-gear fa-fw"></i>&nbsp; Account</span>
     </button>
@@ -424,7 +428,62 @@
         <pre class="logbox" id="nginx-logs">Loading NGINX logs...</pre>
       </section>
     </div>
-    <!-- TAB 5: ACCOUNT -->
+    <!-- TAB 5: RELAY (PULL / PUSH) -->
+    <div id="tab-relay" class="tab-pane">
+      <section class="card" style="margin-bottom:16px;">
+        <div class="section-head">
+          <div>
+            <div class="section-title"><i class="fa-solid fa-download"></i> RTMP Pull Rules (Remote Ingest)</div>
+            <div class="section-desc">Pull remote RTMP streams into local <code>/app/stream</code> pipelines with auto-reconnect</div>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:120px 150px 1fr 120px auto; gap:10px; align-items:end; margin-bottom:14px;">
+          <div class="form-field"><label>App</label><input type="text" id="pull-app" value="live" /></div>
+          <div class="form-field"><label>Local Stream</label><input type="text" id="pull-stream" placeholder="vtv1hd" /></div>
+          <div class="form-field"><label>Source RTMP URL</label><input type="text" id="pull-url" placeholder="rtmp://source-host:1935/live/channel1" /></div>
+          <div class="form-field"><label>Reconnect (ms)</label><input type="number" id="pull-reconnect" value="3000" min="1000" /></div>
+          <button class="btn primary" onclick="addPullRule()"><i class="fa-solid fa-plus"></i> Add Pull</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>LOCAL STREAM</th><th>SOURCE URL</th><th>RECONNECT</th><th>STATUS</th><th>TRAFFIC</th><th>ACTIONS</th></tr>
+            </thead>
+            <tbody id="relay-pull-body">
+              <tr><td colspan="6" style="text-align:center; color:var(--muted);">No RTMP pull rules configured</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <div class="section-title"><i class="fa-solid fa-upload"></i> RTMP Push Rules (Restream)</div>
+            <div class="section-desc">Automatically restream local streams to external RTMP targets (use <code>*</code> for all streams in an app)</div>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns:120px 150px 1fr 120px auto; gap:10px; align-items:end; margin-bottom:14px;">
+          <div class="form-field"><label>App</label><input type="text" id="push-app" value="live" /></div>
+          <div class="form-field"><label>Stream (or *)</label><input type="text" id="push-stream" placeholder="vtv1hd or *" /></div>
+          <div class="form-field"><label>Target RTMP URL</label><input type="text" id="push-url" placeholder="rtmp://a.rtmp.youtube.com/live2/stream-key" /></div>
+          <div class="form-field"><label>Reconnect (ms)</label><input type="number" id="push-reconnect" value="3000" min="1000" /></div>
+          <button class="btn primary" onclick="addPushRule()"><i class="fa-solid fa-plus"></i> Add Push</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>MATCH STREAM</th><th>TARGET URL</th><th>RECONNECT</th><th>STATUS</th><th>TRAFFIC</th><th>ACTIONS</th></tr>
+            </thead>
+            <tbody id="relay-push-body">
+              <tr><td colspan="6" style="text-align:center; color:var(--muted);">No RTMP push rules configured</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 6: ACCOUNT -->
     <div id="tab-account" class="tab-pane">
       <section class="card" style="max-width:520px;">
         <div class="section-head">

@@ -193,7 +193,12 @@ impl RtmpHandshake {
                     c2[HANDSHAKE_PACKET_SIZE - DIGEST_SIZE..].copy_from_slice(&c2_digest);
                 }
 
-                self.state = HandshakeState::WaitS2;
+                if self.in_buf.len() >= HANDSHAKE_PACKET_SIZE {
+                    let _s2 = self.in_buf.split_to(HANDSHAKE_PACKET_SIZE);
+                    self.state = HandshakeState::Done;
+                } else {
+                    self.state = HandshakeState::WaitS2;
+                }
                 Ok(Some(Bytes::from(c2)))
             }
             HandshakeState::WaitS2 => {

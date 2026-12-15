@@ -8,6 +8,7 @@ use media_pipeline::dash::{
 use media_pipeline::drm::KeyStorageMode;
 use media_pipeline::dvr::{parse_dvr_index_filename, parse_timeshift_filename, DvrConfig};
 use media_pipeline::llhls::{await_llhls_playlist, LlHlsConfig};
+use media_pipeline::relay::{RelayConfig, RelayStatusEntry};
 use media_pipeline::router::{unix_now_ms, unix_now_sec};
 use rtmp_protocol::{AudioCodec, VideoCodec};
 use serde::{Deserialize, Serialize};
@@ -580,6 +581,31 @@ pub async fn handle_http_conn(
             return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", b"{\"ok\":true}").await;
         }
         return send_cors_response(&mut writer, &cors_hdr, "400 Bad Request", "text/plain", b"Invalid RTMP JSON").await;
+    }
+
+    if method == "GET" && path == "/api/v1/relay/config" {
+        let cfg = state.pipeline.relay_config.read().await.clone();
+        let json = serde_json::to_vec(&cfg).unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
+    }
+
+    if method == "POST" && path == "/api/v1/relay/config" {
+        if let Ok(cfg) = serde_json::from_slice::<RelayConfig>(&body) {
+            state.pipeline.update_relay_config(cfg).await;
+            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", b"{\"ok\":true}").await;
+        }
+        return send_cors_response(&mut writer, &cors_hdr, "400 Bad Request", "text/plain", b"Invalid Relay JSON").await;
+    }
+
+    if method == "GET" && path == "/api/v1/relay/status" {
+        let list: Vec<RelayStatusEntry> = state
+            .pipeline
+            .relay_statuses
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        let json = serde_json::to_vec(&list).unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
     }
 
     if method == "POST" && path == "/api/v1/drm/rotate" {

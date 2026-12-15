@@ -6,6 +6,7 @@ use crate::fmp4::Fmp4Sample;
 use crate::llhls::{LlHlsConfig, LlHlsMuxer};
 use crate::mpegts::MpegTsMuxer;
 use crate::normalizer::BFrameNormalizer;
+use crate::relay::{RelayConfig, RelayStatusEntry};
 use bytes::Bytes;
 use dashmap::DashMap;
 use rtmp_protocol::{
@@ -46,6 +47,9 @@ pub struct StreamContext {
     pub key: StreamKey,
     pub publisher_session_id: AtomicU64,
     pub flv_tx: broadcast::Sender<Bytes>,
+    pub rtmp_tx: broadcast::Sender<RawRtmpMessage>,
+    pub raw_video_seq: RwLock<Option<RawRtmpMessage>>,
+    pub raw_audio_seq: RwLock<Option<RawRtmpMessage>>,
     pub gop_cache: RwLock<GopCache>,
     pub normalizer: RwLock<BFrameNormalizer>,
     pub mpegts: Arc<RwLock<MpegTsMuxer>>,
@@ -82,6 +86,7 @@ impl StreamContext {
         dvr_cfg: DvrConfig,
     ) -> Self {
         let (flv_tx, _) = broadcast::channel(512);
+        let (rtmp_tx, _) = broadcast::channel(512);
         let now = unix_now_sec();
 
         let mut llhls = LlHlsMuxer::new(&key.app, &key.name, llhls_cfg.clone());
@@ -102,6 +107,9 @@ impl StreamContext {
             key,
             publisher_session_id: AtomicU64::new(publisher_session_id),
             flv_tx,
+            rtmp_tx,
+            raw_video_seq: RwLock::new(None),
+            raw_audio_seq: RwLock::new(None),
             gop_cache: RwLock::new(GopCache::new(600)),
             normalizer: RwLock::new(BFrameNormalizer::new()),
             video_seq_header: RwLock::new(Bytes::new()),
@@ -163,6 +171,8 @@ pub struct MediaPipeline {
     pub default_dvr: RwLock<DvrConfig>,
     pub default_hls: RwLock<LlHlsConfig>,
     pub rtmp_watchdog: RwLock<RtmpWatchdogConfig>,
+    pub relay_config: RwLock<RelayConfig>,
+    pub relay_statuses: DashMap<String, RelayStatusEntry>,
 }
 
 impl Default for MediaPipeline {
@@ -193,6 +203,10 @@ impl MediaPipeline {
             .ok()
             .and_then(|s| serde_json::from_str::<RtmpWatchdogConfig>(&s).ok())
             .unwrap_or_default();
+        let loaded_relay = std::fs::read_to_string(data_dir.join("relay_config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<RelayConfig>(&s).ok())
+            .unwrap_or_default();
         Self {
             streams: DashMap::new(),
             publisher_registry: PublisherRegistry::new(),
@@ -205,6 +219,8 @@ impl MediaPipeline {
             default_dvr: RwLock::new(loaded_dvr),
             default_hls: RwLock::new(loaded_hls),
             rtmp_watchdog: RwLock::new(loaded_rtmp),
+            relay_config: RwLock::new(loaded_relay),
+            relay_statuses: DashMap::new(),
         }
     }
 
@@ -240,6 +256,17 @@ impl MediaPipeline {
         let _ = std::fs::create_dir_all(&self.data_dir);
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = std::fs::write(self.data_dir.join("rtmp_config.json"), json);
+        }
+    }
+
+    pub async fn update_relay_config(&self, cfg: RelayConfig) {
+        {
+            let mut g = self.relay_config.write().await;
+            *g = cfg.clone();
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = std::fs::write(self.data_dir.join("relay_config.json"), json);
         }
     }
 
@@ -400,6 +427,7 @@ impl MediaPipeline {
                 }
 
                 if is_seq {
+                    *ctx.raw_video_seq.write().await = Some(raw_tag.clone());
                     *ctx.video_seq_header.write().await = norm.payload.clone();
                     if vcodec == VideoCodec::H264 {
                         if let Some((pw, ph)) = parse_h264_avcc_dimensions(&norm.payload) {
@@ -470,6 +498,7 @@ impl MediaPipeline {
                     .push_audio(a.is_sequence_header, tag_bytes.clone());
 
                 if a.is_sequence_header {
+                    *ctx.raw_audio_seq.write().await = Some(raw_tag.clone());
                     ctx.llhls.write().await.set_audio_sequence_header(&a.payload);
                     ctx.mpegts
                         .write()
@@ -494,6 +523,10 @@ impl MediaPipeline {
                     self.total_bytes_out.fetch_add(out, Ordering::Relaxed);
                 }
             }
+        }
+
+        if ctx.rtmp_tx.receiver_count() > 0 {
+            let _ = ctx.rtmp_tx.send(raw_tag);
         }
     }
 

@@ -33,7 +33,7 @@ pub struct EngineRuntime {
     pub tokio_rt: Mutex<Option<Runtime>>,
     pub pipeline: Arc<MediaPipeline>,
     pub control_state: Arc<ControlPlaneState>,
-    next_session_id: AtomicU64,
+    pub next_session_id: AtomicU64,
 }
 
 static GLOBAL_ENGINE: Mutex<Option<Arc<EngineRuntime>>> = Mutex::new(None);
@@ -90,6 +90,10 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
             let eng_clone = Arc::clone(&engine);
             rt.spawn(async move {
                 let _ = run_rtmp_listener(rtmp_listener, eng_clone).await;
+            });
+            let eng_relay = Arc::clone(&engine);
+            rt.spawn(async move {
+                crate::relay_runner::run_relay_supervisor(eng_relay).await;
             });
         }
     }

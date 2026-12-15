@@ -10,6 +10,7 @@ pub mod fmp4;
 pub mod llhls;
 pub mod mpegts;
 pub mod normalizer;
+pub mod relay;
 pub mod router;
 
 pub use abr::{generate_master_playlist, generate_master_playlist_with_file, infer_abr_group, AbrRendition};
@@ -29,4 +30,5 @@ pub use fmp4::{
 pub use llhls::{await_llhls_playlist, LlHlsConfig, LlHlsMuxer, LlHlsPart, LlHlsSegment};
 pub use mpegts::{MpegTsMuxer, TsSegment};
 pub use normalizer::{BFrameNormalizer, NormalizedVideoFrame, SoftSegmentWindow};
+pub use relay::{RelayConfig, RelayPullRule, RelayPushRule, RelayStatusEntry};
 pub use router::{parse_h264_avcc_dimensions, MediaPipeline, StreamContext, StreamTelemetry};

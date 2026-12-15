@@ -19,6 +19,7 @@ function switchTab(name, btn) {
     dvr: 'DVR Storage, Cache & Timeshift',
     security: 'DRM & Stream Access ACL',
     system: 'RTMP Watchdog & NGINX Logs',
+    relay: 'RTMP Relay (Pull & Push)',
     account: 'Account'
   };
   document.getElementById('page-title').textContent = titles[name] || 'Control Plane';
@@ -612,9 +613,177 @@ async function boot() {
   loadTokenConfig();
   loadRtmpConfig();
   loadAcl();
+  loadRelayConfig();
+  loadRelayStatus();
   checkForUpdates(false);
   connectSse();
   loadLogs();
   setInterval(loadLogs, 5000);
+  setInterval(loadRelayStatus, 4000);
 }
 boot();
+
+let relayConfig = { pulls: [], pushes: [] };
+let relayStatuses = [];
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  if (b < 1024) return `${b} B`;
+  if (b < 1048576) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1073741824) return `${(b / 1048576).toFixed(2)} MB`;
+  return `${(b / 1073741824).toFixed(2)} GB`;
+}
+
+async function loadRelayConfig() {
+  try {
+    const r = await fetch('/api/v1/relay/config');
+    if (r.ok) {
+      relayConfig = await r.json();
+      renderRelayTables();
+    }
+  } catch (_) {}
+}
+
+async function loadRelayStatus() {
+  try {
+    const r = await fetch('/api/v1/relay/status');
+    if (r.ok) {
+      relayStatuses = await r.json();
+      renderRelayTables();
+    }
+  } catch (_) {}
+}
+
+async function saveRelayConfig() {
+  const r = await fetch('/api/v1/relay/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(relayConfig)
+  });
+  if (r.ok) {
+    showToast('Relay configuration saved');
+    renderRelayTables();
+    setTimeout(loadRelayStatus, 800);
+  } else {
+    showToast('Failed to save relay configuration');
+  }
+}
+
+function addPullRule() {
+  const app = (document.getElementById('pull-app').value || '').trim();
+  const stream = (document.getElementById('pull-stream').value || '').trim();
+  const source_url = (document.getElementById('pull-url').value || '').trim();
+  const reconnect_ms = parseInt(document.getElementById('pull-reconnect').value || '3000', 10);
+  if (!app || !stream || !source_url.startsWith('rtmp://')) {
+    showToast('Enter app, stream, and valid rtmp:// source URL');
+    return;
+  }
+  relayConfig.pulls.push({
+    id: 'pull_' + Date.now(),
+    enabled: true,
+    app,
+    stream,
+    source_url,
+    reconnect_ms: isNaN(reconnect_ms) ? 3000 : reconnect_ms
+  });
+  document.getElementById('pull-stream').value = '';
+  document.getElementById('pull-url').value = '';
+  saveRelayConfig();
+}
+
+function addPushRule() {
+  const app = (document.getElementById('push-app').value || '').trim();
+  const stream = (document.getElementById('push-stream').value || '').trim();
+  const target_url = (document.getElementById('push-url').value || '').trim();
+  const reconnect_ms = parseInt(document.getElementById('push-reconnect').value || '3000', 10);
+  if (!app || !stream || !target_url.startsWith('rtmp://')) {
+    showToast('Enter app, stream (or *), and valid rtmp:// target URL');
+    return;
+  }
+  relayConfig.pushes.push({
+    id: 'push_' + Date.now(),
+    enabled: true,
+    app,
+    stream,
+    target_url,
+    reconnect_ms: isNaN(reconnect_ms) ? 3000 : reconnect_ms
+  });
+  document.getElementById('push-stream').value = '';
+  document.getElementById('push-url').value = '';
+  saveRelayConfig();
+}
+
+function toggleRelayRule(kind, id) {
+  const arr = kind === 'pull' ? relayConfig.pulls : relayConfig.pushes;
+  const item = arr.find(x => x.id === id);
+  if (item) {
+    item.enabled = !item.enabled;
+    saveRelayConfig();
+  }
+}
+
+function deleteRelayRule(kind, id) {
+  if (kind === 'pull') relayConfig.pulls = relayConfig.pulls.filter(x => x.id !== id);
+  else relayConfig.pushes = relayConfig.pushes.filter(x => x.id !== id);
+  saveRelayConfig();
+}
+
+function relayStatusBadge(enabled, statuses) {
+  if (!enabled) return '<span class="badge">DISABLED</span>';
+  if (!statuses.length) return '<span class="badge">IDLE</span>';
+  const st = statuses[0];
+  if (st.state === 'connected') return '<span class="badge ok">CONNECTED</span>';
+  if (st.state === 'connecting') return '<span class="badge warn">CONNECTING</span>';
+  return `<span class="badge err" title="${(st.last_error || '').replace(/"/g, '&quot;')}">ERROR</span>`;
+}
+
+function renderRelayTables() {
+  const countEl = document.getElementById('nav-relay-count');
+  if (countEl) countEl.textContent = String((relayConfig.pulls?.length || 0) + (relayConfig.pushes?.length || 0));
+
+  const pullBody = document.getElementById('relay-pull-body');
+  if (pullBody) {
+    if (!relayConfig.pulls || !relayConfig.pulls.length) {
+      pullBody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--muted);">No RTMP pull rules configured</td></tr>';
+    } else {
+      pullBody.innerHTML = relayConfig.pulls.map(r => {
+        const sts = relayStatuses.filter(s => s.kind === 'pull' && s.id === r.id);
+        const bytes = sts.reduce((acc, s) => acc + (s.bytes_transferred || 0), 0);
+        return `<tr>
+          <td><code>/${r.app}/${r.stream}</code></td>
+          <td><code>${r.source_url}</code></td>
+          <td>${r.reconnect_ms} ms</td>
+          <td>${relayStatusBadge(r.enabled, sts)}</td>
+          <td>${fmtBytes(bytes)}</td>
+          <td style="display:flex; gap:6px;">
+            <button class="btn" onclick="toggleRelayRule('pull','${r.id}')">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn danger" onclick="deleteRelayRule('pull','${r.id}')"><i class="fa-solid fa-trash"></i></button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+  }
+
+  const pushBody = document.getElementById('relay-push-body');
+  if (pushBody) {
+    if (!relayConfig.pushes || !relayConfig.pushes.length) {
+      pushBody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--muted);">No RTMP push rules configured</td></tr>';
+    } else {
+      pushBody.innerHTML = relayConfig.pushes.map(r => {
+        const sts = relayStatuses.filter(s => s.kind === 'push' && s.id === r.id);
+        const bytes = sts.reduce((acc, s) => acc + (s.bytes_transferred || 0), 0);
+        return `<tr>
+          <td><code>/${r.app}/${r.stream}</code></td>
+          <td><code>${r.target_url}</code></td>
+          <td>${r.reconnect_ms} ms</td>
+          <td>${relayStatusBadge(r.enabled, sts)}</td>
+          <td>${fmtBytes(bytes)}</td>
+          <td style="display:flex; gap:6px;">
+            <button class="btn" onclick="toggleRelayRule('push','${r.id}')">${r.enabled ? 'Disable' : 'Enable'}</button>
+            <button class="btn danger" onclick="deleteRelayRule('push','${r.id}')"><i class="fa-solid fa-trash"></i></button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+  }
+}

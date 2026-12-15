@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod ngx_sys;
+pub mod relay_runner;
 
 use bridge::{shutdown_engine, start_engine, EngineConfig};
 use libc::{c_char, c_void};

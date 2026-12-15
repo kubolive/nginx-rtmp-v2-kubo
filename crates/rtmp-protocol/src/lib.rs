@@ -2,6 +2,7 @@
 
 pub mod amf;
 pub mod chunk;
+pub mod client;
 pub mod ertmp;
 pub mod handshake;
 pub mod session;
@@ -12,6 +13,7 @@ use thiserror::Error;
 
 pub use amf::{AmfValue, RtmpCommand};
 pub use chunk::{ChunkDecoder, ChunkEncoder, RtmpHeader, RtmpMessageType};
+pub use client::{ClientAction, ClientState, RtmpClientRole, RtmpClientSession, RtmpUrl};
 pub use ertmp::{
     parse_audio_tag, parse_video_tag, AudioCodec, AudioFrameInfo, ErtmpPacketType, FrameType,
     MediaFrame, VideoCodec, VideoFrameInfo,
