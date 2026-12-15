@@ -21,6 +21,9 @@ use tokio::net::{TcpListener, TcpStream};
 pub const PANEL_HTML: &str = include_str!("../ui/panel.html");
 pub const PANEL_CSS: &str = include_str!("../ui/panel.css");
 pub const PANEL_JS: &str = include_str!("../ui/panel.js");
+pub const FA_CSS: &str = include_str!("../ui/fa/all.min.css");
+pub const FA_SOLID_WOFF2: &[u8] = include_bytes!("../ui/fa/webfonts/fa-solid-900.woff2");
+pub const FA_REGULAR_WOFF2: &[u8] = include_bytes!("../ui/fa/webfonts/fa-regular-400.woff2");
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_REPO: &str = "kubolive/nginx-rtmp-v2-kubo";
 
@@ -315,6 +318,18 @@ pub async fn handle_http_conn(
     }
     if method == "GET" && path == "/panel/panel.js" {
         return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/javascript; charset=utf-8", PANEL_JS.as_bytes()).await;
+    }
+    if method == "GET" && path == "/panel/fa/all.min.css" {
+        let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=604800\r\n");
+        return send_response_ex(&mut writer, "200 OK", "text/css; charset=utf-8", FA_CSS.as_bytes(), &hdrs).await;
+    }
+    if method == "GET" && path == "/panel/fa/webfonts/fa-solid-900.woff2" {
+        let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=604800\r\n");
+        return send_response_ex(&mut writer, "200 OK", "font/woff2", FA_SOLID_WOFF2, &hdrs).await;
+    }
+    if method == "GET" && path == "/panel/fa/webfonts/fa-regular-400.woff2" {
+        let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=604800\r\n");
+        return send_response_ex(&mut writer, "200 OK", "font/woff2", FA_REGULAR_WOFF2, &hdrs).await;
     }
 
     // 2. SSE Real-time Telemetry
