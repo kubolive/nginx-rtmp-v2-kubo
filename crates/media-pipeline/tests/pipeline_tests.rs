@@ -558,13 +558,14 @@ fn test_timeshift_rfc8216bis_discontinuity_and_delta_skip() {
     }
 
     let now_ms = base_ms + 16 * 2000 + 5000;
-    let full = dvr.build_timeshift_playlist_opts(now_ms, 0, false).unwrap();
+    // Anchor is T_latest (base_ms + 15*2000 + 5000); 26s window covers 14 GOPs (2..16), leaving GOP 1's discontinuity before window
+    let full = dvr.build_live_dvr_playlist_opts(now_ms, 26, false).unwrap();
     assert!(full.contains("#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL="));
     assert!(full.contains("#EXT-X-START:TIME-OFFSET=-"));
     assert!(full.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
     assert!(full.contains("#EXT-X-PROGRAM-DATE-TIME:"));
 
-    let delta = dvr.build_timeshift_playlist_opts(now_ms, 0, true).unwrap();
+    let delta = dvr.build_live_dvr_playlist_opts(now_ms, 26, true).unwrap();
     assert!(delta.contains("#EXT-X-VERSION:9"));
     assert!(delta.contains("#EXT-X-SKIP:SKIPPED-SEGMENTS=4"));
     assert!(delta.contains("#EXT-X-MAP:URI=\"/archive/live/ts_test/init.mp4\""));

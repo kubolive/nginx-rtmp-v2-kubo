@@ -891,11 +891,11 @@ pub async fn handle_http_conn(
                     }
                     return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
                 }
-                if let Some(offset_sec) = parse_timeshift_filename(file) {
+                if let Some(window_sec) = parse_timeshift_filename(file) {
                     ctx.touch_hls_viewer(&client_ip);
                     let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
                     let dvr = ctx.dvr.read().await;
-                    if let Some(mut m3u8) = dvr.build_timeshift_playlist_opts(unix_now_ms(), offset_sec, skip) {
+                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), window_sec, skip) {
                         if let Some((t, e)) = qs_tok {
                             m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                         }
@@ -1012,9 +1012,9 @@ pub async fn handle_http_conn(
                 if !dvr.config.enabled {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
-                if let Some(offset_sec) = parse_timeshift_filename(file) {
+                if let Some(window_sec) = parse_timeshift_filename(file) {
                     let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
-                    if let Some(mut m3u8) = dvr.build_timeshift_playlist_opts(unix_now_ms(), offset_sec, skip) {
+                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), window_sec, skip) {
                         if let (Some(t), Some(e)) = (tok, exp) {
                             m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                         }

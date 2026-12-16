@@ -259,12 +259,20 @@ impl DvrEngine {
             return 0;
         }
         let root = self.base_stream_dir();
-        if !root.exists() {
+        let mut idx_files = Vec::new();
+        if root.exists() {
+            collect_idx_files(&root, &mut idx_files);
+        }
+        if idx_files.is_empty() {
+            if let Some(b_root) = self.backup_stream_dir() {
+                if b_root.exists() {
+                    collect_idx_files(&b_root, &mut idx_files);
+                }
+            }
+        }
+        if idx_files.is_empty() {
             return 0;
         }
-
-        let mut idx_files = Vec::new();
-        collect_idx_files(&root, &mut idx_files);
         idx_files.sort();
 
         let mut max_seq = 0u64;
@@ -371,7 +379,8 @@ impl DvrEngine {
         Some(out)
     }
 
-    /// Live DVR Sliding Window (`?dvr=<seconds>`, supports `?_HLS_skip=YES` delta updates).
+    /// Unified Live DVR / Timeshift Sliding Window (`?dvr=<seconds>` & `/timeshift/.../index_<sec>.m3u8`),
+    /// anchored at `T_latest_segment` (`[T_latest - window_sec, T_latest]`) with optional `?_HLS_skip=YES`.
     pub fn build_live_dvr_playlist(&self, now_ms: u64, window_sec: u64) -> Option<String> {
         self.build_live_dvr_playlist_opts(now_ms, window_sec, false)
     }
@@ -385,8 +394,9 @@ impl DvrEngine {
         if !self.config.enabled || self.timeline.is_empty() {
             return None;
         }
-        let start_ms = now_ms.saturating_sub(window_sec.max(10) * 1000);
-        let matched: Vec<&GopEntry> = self.timeline.range(start_ms..=now_ms).map(|(_, v)| v).collect();
+        let anchor_ms = self.timeline.keys().next_back().copied().unwrap_or(now_ms);
+        let start_ms = anchor_ms.saturating_sub(window_sec.max(10) * 1000);
+        let matched: Vec<&GopEntry> = self.timeline.range(start_ms..=anchor_ms).map(|(_, v)| v).collect();
         if matched.is_empty() {
             return None;
         }
@@ -447,35 +457,9 @@ impl DvrEngine {
         out
     }
 
-    /// Timeshift Live (`GET /timeshift/{app}/{stream}/index_{offset_sec}.m3u8`).
-    /// Sliding window of the latest `timeshift_window_gops` GOPs ending before `now_ms - offset_sec * 1000`.
-    pub fn build_timeshift_playlist(&self, now_ms: u64, offset_sec: u64) -> Option<String> {
-        self.build_timeshift_playlist_opts(now_ms, offset_sec, false)
-    }
-
-    pub fn build_timeshift_playlist_opts(
-        &self,
-        now_ms: u64,
-        offset_sec: u64,
-        delta_skip: bool,
-    ) -> Option<String> {
-        if !self.config.enabled {
-            return None;
-        }
-        let virtual_now_ms = now_ms.saturating_sub(offset_sec * 1000);
-        let win_count = self.config.timeshift_window_gops.max(12);
-        let candidates: Vec<&GopEntry> = self
-            .timeline
-            .range(..=virtual_now_ms)
-            .rev()
-            .take(win_count)
-            .map(|(_, v)| v)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let window: Vec<&GopEntry> = candidates.into_iter().rev().collect();
-        Some(self.render_sliding_window_playlist(&window, delta_skip))
+    /// Unified Timeshift alias calling `build_live_dvr_playlist_opts`.
+    pub fn build_timeshift_playlist(&self, now_ms: u64, window_sec: u64) -> Option<String> {
+        self.build_live_dvr_playlist_opts(now_ms, window_sec, false)
     }
 
     /// Reads a GOP Cluster from `.mkv` via `.idx` offset (with RAM/Disk cache + backup_dir fallback)
