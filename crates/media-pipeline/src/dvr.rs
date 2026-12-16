@@ -297,9 +297,13 @@ impl DvrEngine {
         ))
     }
 
-    /// DVR Catchup VOD (`GET /dvr/{app}/{stream}/index_{start}_{stop}.m3u8`).
+    /// DVR Catchup VOD/EVENT (`GET /dvr/{app}/{stream}/index_{start}_{stop}.m3u8`).
     /// Accepts epoch seconds or milliseconds (auto-normalized: < 10_000_000_000 => seconds).
     pub fn build_vod_playlist(&self, start_raw: u64, stop_raw: u64) -> Option<String> {
+        self.build_vod_playlist_at(start_raw, stop_raw, u64::MAX)
+    }
+
+    pub fn build_vod_playlist_at(&self, start_raw: u64, stop_raw: u64, now_ms: u64) -> Option<String> {
         if !self.config.enabled {
             return None;
         }
@@ -308,6 +312,8 @@ impl DvrEngine {
         if stop_ms < start_ms || self.timeline.is_empty() {
             return None;
         }
+
+        let is_live_catchup = stop_ms > now_ms;
 
         // Snap back to nearest IDR keyframe at or before start_ms
         let effective_start = self
@@ -319,7 +325,7 @@ impl DvrEngine {
 
         let matched: Vec<&GopEntry> = self
             .timeline
-            .range(effective_start..=stop_ms)
+            .range(effective_start..=stop_ms.min(now_ms))
             .map(|(_, v)| v)
             .collect();
 
@@ -335,7 +341,12 @@ impl DvrEngine {
             .max(1);
 
         let mut out = String::with_capacity(1024);
-        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        out.push_str(if is_live_catchup {
+            "#EXT-X-PLAYLIST-TYPE:EVENT\n"
+        } else {
+            "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        });
         out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
         out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", matched[0].gop_seq));
         out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
@@ -348,12 +359,47 @@ impl DvrEngine {
             if g.discontinuity || gap {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
             }
+            out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
             out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
             prev_end = Some(g.start_epoch_ms + g.duration_ms as u64);
         }
 
-        out.push_str("#EXT-X-ENDLIST\n");
+        if !is_live_catchup {
+            out.push_str("#EXT-X-ENDLIST\n");
+        }
+        Some(out)
+    }
+
+    /// Live DVR Sliding Window (`?dvr=<seconds>`).
+    pub fn build_live_dvr_playlist(&self, now_ms: u64, window_sec: u64) -> Option<String> {
+        if !self.config.enabled || self.timeline.is_empty() {
+            return None;
+        }
+        let start_ms = now_ms.saturating_sub(window_sec.max(10) * 1000);
+        let matched: Vec<&GopEntry> = self.timeline.range(start_ms..=now_ms).map(|(_, v)| v).collect();
+        if matched.is_empty() {
+            return None;
+        }
+        let max_dur = matched
+            .iter()
+            .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
+            .max()
+            .unwrap_or(4)
+            .max(1);
+        let mut out = String::with_capacity(2048);
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
+        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", matched[0].gop_seq));
+        out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
+        for g in matched {
+            if g.discontinuity {
+                out.push_str("#EXT-X-DISCONTINUITY\n");
+            }
+            out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
+            out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
+            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
+        }
         Some(out)
     }
 
@@ -393,6 +439,7 @@ impl DvrEngine {
             if g.discontinuity {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
             }
+            out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
             out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
         }
@@ -531,11 +578,23 @@ pub fn parse_dvr_index_filename(filename: &str) -> Option<(u64, u64)> {
 }
 
 pub fn parse_timeshift_filename(filename: &str) -> Option<u64> {
+    if let Some(inner) = filename.strip_prefix("timeshift_rel-").and_then(|s| s.strip_suffix(".m3u8")) {
+        return inner.parse::<u64>().ok();
+    }
     let inner = filename.strip_prefix("index_")?.strip_suffix(".m3u8")?;
     if inner.contains('_') {
         return None;
     }
     inner.parse::<u64>().ok()
+}
+
+pub fn format_iso8601_utc(epoch_ms: u64) -> String {
+    let total_sec = epoch_ms / 1000;
+    let ms = epoch_ms % 1000;
+    let (y, m, d, h) = epoch_ms_to_utc_ymdh(epoch_ms);
+    let min = (total_sec % 3600) / 60;
+    let sec = total_sec % 60;
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}.{ms:03}Z")
 }
 
 // --- EBML / Matroska Helpers ---

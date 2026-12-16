@@ -743,10 +743,12 @@ pub async fn handle_http_conn(
     if let Some((is_legacy_dash, app, target, file, req_tok, req_exp)) = media_route {
         let allowed_fmts: &[&str] = match file {
             "master_ll.m3u8" => &["llhls"],
-            "playlist.m3u8" => &["fmp4", "hls", "llhls"],
+            "playlist.m3u8" => &["fmp4", "hls", "llhls", "dvr"],
             "manifest.mpd" | "clearkey" => &["dash"],
             f if f.starts_with("dash_init") || f.starts_with("dash_seg_") => &["dash"],
-            "index.m3u8" | "master.m3u8" => &["hls"],
+            "index.m3u8" | "master.m3u8" => &["hls", "dvr"],
+            f if f.starts_with("timeshift_rel-") => &["timeshift"],
+            f if f.starts_with("archive-") => &["dvr"],
             f if f.ends_with(".ts") => &["hls"],
             "init.mp4" => &["fmp4", "llhls", "dash", "dvr", "timeshift"],
             f if f.ends_with(".m4s") => {
@@ -850,6 +852,15 @@ pub async fn handle_http_conn(
             if let Some(ctx) = state.pipeline.streams.get(&format!("{app}/{target}")) {
                 if file == "index.m3u8" {
                     ctx.touch_hls_viewer(&client_ip);
+                    if let Some(dvr_sec) = qparams.get("dvr").and_then(|s| s.parse::<u64>().ok()) {
+                        let dvr = ctx.dvr.read().await;
+                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist(unix_now_ms(), dvr_sec) {
+                            if let Some((t, e)) = qs_tok {
+                                m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
+                            }
+                            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
+                        }
+                    }
                     let ts = ctx.mpegts.read().await;
                     let ll = ctx.llhls.read().await;
                     let mut m3u8 = ts.render_playlist(&ll.drm, unix_now_ms(), &client_ip);
@@ -860,12 +871,45 @@ pub async fn handle_http_conn(
                 }
                 if file == "playlist.m3u8" {
                     ctx.touch_hls_viewer(&client_ip);
+                    if let Some(dvr_sec) = qparams.get("dvr").and_then(|s| s.parse::<u64>().ok()) {
+                        let dvr = ctx.dvr.read().await;
+                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist(unix_now_ms(), dvr_sec) {
+                            if let Some((t, e)) = qs_tok {
+                                m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
+                            }
+                            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
+                        }
+                    }
                     let ll = ctx.llhls.read().await;
                     let mut m3u8 = ll.render_fmp4_playlist(unix_now_ms(), &client_ip);
                     if let Some((t, e)) = qs_tok {
                         m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                     }
                     return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
+                }
+                if let Some(offset_sec) = parse_timeshift_filename(file) {
+                    ctx.touch_hls_viewer(&client_ip);
+                    let dvr = ctx.dvr.read().await;
+                    if let Some(mut m3u8) = dvr.build_timeshift_playlist(unix_now_ms(), offset_sec) {
+                        if let Some((t, e)) = qs_tok {
+                            m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
+                        }
+                        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
+                    }
+                }
+                if let Some(rest) = file.strip_prefix("archive-").and_then(|s| s.strip_suffix(".m3u8")) {
+                    if let Some((s_str, d_str)) = rest.split_once('-') {
+                        if let (Ok(utc_start), Ok(dur)) = (s_str.parse::<u64>(), d_str.parse::<u64>()) {
+                            let dvr = ctx.dvr.read().await;
+                            let stop = utc_start.saturating_add(dur);
+                            if let Some(mut vod) = dvr.build_vod_playlist_at(utc_start, stop, unix_now_ms()) {
+                                if let Some((t, e)) = qs_tok {
+                                    vod = rewrite_m3u8_with_token(&vod, t, e);
+                                }
+                                return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", vod.as_bytes()).await;
+                            }
+                        }
+                    }
                 }
                 if file.ends_with(".ts") {
                     if let Some(bytes) = ctx.mpegts.read().await.get_segment_by_name(file) {
@@ -935,7 +979,7 @@ pub async fn handle_http_conn(
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some((start, stop)) = parse_dvr_index_filename(file) {
-                    if let Some(mut vod) = dvr.build_vod_playlist(start, stop) {
+                    if let Some(mut vod) = dvr.build_vod_playlist_at(start, stop, unix_now_ms()) {
                         if let (Some(t), Some(e)) = (tok, exp) {
                             vod = rewrite_m3u8_with_token(&vod, t, e);
                         }
@@ -999,7 +1043,8 @@ pub async fn handle_http_conn(
                     let vseq = ctx.video_seq_header.read().await.clone();
                     let ll = ctx.llhls.read().await;
                     let init = media_pipeline::build_init_mp4_av(vcodec, w, h, &vseq, None, ll.audio_cfg.as_ref());
-                    return send_cors_response(&mut writer, &cors_hdr, "200 OK", "video/mp4", &init).await;
+                    let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=31536000, immutable\r\n");
+                    return send_response_ex(&mut writer, "200 OK", "video/mp4", &init, &hdrs).await;
                 }
                 let mut dvr = ctx.dvr.write().await;
                 if !dvr.config.enabled {
@@ -1008,7 +1053,8 @@ pub async fn handle_http_conn(
                 if let Some(seq_s) = file.strip_prefix("gop_").and_then(|s| s.strip_suffix(".m4s")) {
                     if let Ok(gop_seq) = seq_s.parse::<u64>() {
                         if let Some(bytes) = dvr.read_archive_gop_fmp4(gop_seq) {
-                            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "video/iso.segment", &bytes).await;
+                            let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=31536000, immutable\r\n");
+                            return send_response_ex(&mut writer, "200 OK", "video/iso.segment", &bytes, &hdrs).await;
                         }
                     }
                 }

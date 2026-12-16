@@ -59,6 +59,7 @@ pub struct StreamContext {
     pub gop_samples: RwLock<Vec<Fmp4Sample>>,
     pub gop_audio_samples: RwLock<Vec<AudioSample>>,
     pub gop_start_epoch_ms: AtomicU64,
+    pub gop_start_pts_ms: AtomicU64,
     pub video_codec: RwLock<VideoCodec>,
     pub audio_codec: RwLock<AudioCodec>,
     pub width: AtomicU64,
@@ -117,6 +118,7 @@ impl StreamContext {
             gop_samples: RwLock::new(Vec::with_capacity(128)),
             gop_audio_samples: RwLock::new(Vec::with_capacity(256)),
             gop_start_epoch_ms: AtomicU64::new(0),
+            gop_start_pts_ms: AtomicU64::new(0),
             video_codec: RwLock::new(VideoCodec::H264),
             audio_codec: RwLock::new(AudioCodec::Aac),
             width: AtomicU64::new(0),
@@ -475,15 +477,25 @@ impl MediaPipeline {
                     // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (min 500ms GOP to avoid 0.1s micro-cuts)
                     let mut gop_buf = ctx.gop_samples.write().await;
                     let cur_start = ctx.gop_start_epoch_ms.load(Ordering::Relaxed);
-                    if norm.is_keyframe && !gop_buf.is_empty() && now_ms.saturating_sub(cur_start) >= 500 {
+                    let cur_pts = ctx.gop_start_pts_ms.load(Ordering::Relaxed);
+                    let pts_elapsed = norm.dts_ms.saturating_sub(cur_pts);
+                    let wall_elapsed = now_ms.saturating_sub(cur_start);
+                    if norm.is_keyframe && !gop_buf.is_empty() && (pts_elapsed >= 500 || wall_elapsed >= 500) {
                         let start_ms = ctx.gop_start_epoch_ms.swap(now_ms, Ordering::Relaxed);
-                        let dur_ms = now_ms.saturating_sub(start_ms).max(500) as u32;
+                        let start_pts = ctx.gop_start_pts_ms.swap(norm.dts_ms, Ordering::Relaxed);
+                        let pts_dur = norm.dts_ms.saturating_sub(start_pts);
+                        let dur_ms = if pts_dur >= 500 && pts_dur <= 60_000 {
+                            pts_dur as u32
+                        } else {
+                            now_ms.saturating_sub(start_ms).max(500) as u32
+                        };
                         let finished_gop = std::mem::take(&mut *gop_buf);
                         let finished_audio = std::mem::take(&mut *ctx.gop_audio_samples.write().await);
                         ctx.dvr.write().await.write_gop_av(start_ms, dur_ms, &finished_gop, &finished_audio);
                     }
                     if gop_buf.is_empty() {
                         ctx.gop_start_epoch_ms.store(now_ms, Ordering::Relaxed);
+                        ctx.gop_start_pts_ms.store(norm.dts_ms, Ordering::Relaxed);
                     }
                     gop_buf.push(Fmp4Sample {
                         duration_ms: 33,
