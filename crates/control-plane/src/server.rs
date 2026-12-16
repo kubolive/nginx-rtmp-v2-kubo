@@ -997,7 +997,8 @@ pub async fn handle_http_conn(
                     let w = ctx.width.load(Ordering::Relaxed) as u32;
                     let h = ctx.height.load(Ordering::Relaxed) as u32;
                     let vseq = ctx.video_seq_header.read().await.clone();
-                    let init = media_pipeline::build_init_mp4_av(vcodec, w, h, &vseq, None, None);
+                    let ll = ctx.llhls.read().await;
+                    let init = media_pipeline::build_init_mp4_av(vcodec, w, h, &vseq, None, ll.audio_cfg.as_ref());
                     return send_cors_response(&mut writer, &cors_hdr, "200 OK", "video/mp4", &init).await;
                 }
                 let mut dvr = ctx.dvr.write().await;

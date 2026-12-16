@@ -4,7 +4,7 @@
 //! - Serves DVR Catchup VOD (`index_{start}_{stop}.m3u8`), Timeshift Live (`index_{offset_sec}.m3u8`),
 //!   and on-the-fly fMP4 archive fragments (`/archive/{app}/{stream}/gop_{gop_seq}.m4s`).
 
-use crate::fmp4::{build_media_fragment, Fmp4Sample};
+use crate::fmp4::{build_media_fragment_av, AudioSample, Fmp4Sample};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -57,6 +57,7 @@ pub struct DvrEngine {
     pub stream: String,
     pub data_dir: PathBuf,
     pub config: DvrConfig,
+    pub audio_sample_rate: u32,
     /// Ordered by `start_epoch_ms`
     timeline: BTreeMap<u64, GopEntry>,
     seq_index: HashMap<u64, u64>,
@@ -81,6 +82,7 @@ impl DvrEngine {
             stream: stream.into(),
             data_dir,
             config: DvrConfig::default(),
+            audio_sample_rate: 48_000,
             timeline: BTreeMap::new(),
             seq_index: HashMap::new(),
             next_gop_seq: 1,
@@ -117,6 +119,16 @@ impl DvrEngine {
     /// Writes a completed GOP as an EBML `Cluster` into the hourly `.mkv` file
     /// and appends its 33-byte binary record into the `.idx` file (plus backup_dir mirror if configured).
     pub fn write_gop(&mut self, start_epoch_ms: u64, duration_ms: u32, samples: &[Fmp4Sample]) {
+        self.write_gop_av(start_epoch_ms, duration_ms, samples, &[]);
+    }
+
+    pub fn write_gop_av(
+        &mut self,
+        start_epoch_ms: u64,
+        duration_ms: u32,
+        samples: &[Fmp4Sample],
+        audio: &[AudioSample],
+    ) {
         if !self.config.enabled || samples.is_empty() {
             return;
         }
@@ -134,7 +146,7 @@ impl DvrEngine {
             .unwrap_or(false);
         self.last_gop_end_ms = Some(start_epoch_ms + duration_ms as u64);
 
-        let cluster = build_ebml_cluster(start_epoch_ms, samples);
+        let cluster = build_ebml_cluster_av(start_epoch_ms, samples, audio);
         let byte_offset = self.current_mkv_offset;
         let byte_len = cluster.len() as u32;
 
@@ -423,27 +435,21 @@ impl DvrEngine {
         let mut cluster_buf = vec![0u8; entry.byte_len as usize];
         f.read_exact(&mut cluster_buf).ok()?;
 
-        let frames = parse_ebml_cluster_frames(&cluster_buf);
-        let frame_count = frames.len().max(1) as u32;
-        let per_frame_ms = (entry.duration_ms / frame_count).max(1);
-        let samples: Vec<Fmp4Sample> = frames
-            .into_iter()
-            .enumerate()
-            .map(|(i, (is_kf, payload))| Fmp4Sample {
-                duration_ms: per_frame_ms,
-                is_keyframe: i == 0 || is_kf,
-                is_bframe: false,
-                cts_offset: 0,
-                data: payload,
-            })
-            .collect();
+        let first_epoch_ms = self.timeline.keys().next().copied().unwrap_or(entry.start_epoch_ms);
+        let rel_dts_ms = entry.start_epoch_ms.saturating_sub(first_epoch_ms);
+        let (samples, audio_samples) =
+            parse_ebml_cluster_frames_av(&cluster_buf, rel_dts_ms, entry.duration_ms);
 
         if samples.is_empty() {
             return None;
         }
-        let first_epoch_ms = self.timeline.keys().next().copied().unwrap_or(entry.start_epoch_ms);
-        let rel_dts_ms = entry.start_epoch_ms.saturating_sub(first_epoch_ms);
-        let frag = build_media_fragment(gop_seq as u32, rel_dts_ms, &samples);
+        let frag = build_media_fragment_av(
+            gop_seq as u32,
+            rel_dts_ms,
+            &samples,
+            &audio_samples,
+            self.audio_sample_rate,
+        );
         self.insert_ram_cache(gop_seq, frag.clone());
         if let Some(c_dir) = &self.config.cache_dir {
             let _ = std::fs::create_dir_all(c_dir);
@@ -589,24 +595,43 @@ fn build_ebml_mkv_header() -> Vec<u8> {
     out.to_vec()
 }
 
-fn build_ebml_cluster(cluster_timecode_ms: u64, samples: &[Fmp4Sample]) -> Vec<u8> {
-    let mut body = BytesMut::with_capacity(4096);
+fn build_ebml_cluster_av(
+    cluster_timecode_ms: u64,
+    samples: &[Fmp4Sample],
+    audio: &[AudioSample],
+) -> Vec<u8> {
+    let mut body = BytesMut::with_capacity(8192);
     // Cluster Timecode (0xE7)
     body.put_u8(0xE7);
     body.put_u8(0x88); // 8-byte uint
     body.put_u64(cluster_timecode_ms);
 
-    let mut rel_ts: i16 = 0;
     for s in samples {
-        // SimpleBlock (0xA3): track(0x81) + rel_time(i16) + flags(0x80 if keyframe) + payload
+        // SimpleBlock (0xA3): track(0x81=video) + cts_offset(i16) + flags(0x80 if keyframe) + payload
         let block_len = 4 + s.data.len();
         body.put_u8(0xA3);
         write_vint_size(&mut body, block_len);
-        body.put_u8(0x81); // Track 1
-        body.put_i16(rel_ts);
+        body.put_u8(0x81); // Track 1 (Video)
+        let cts16 = s.cts_offset.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        body.put_i16(cts16);
         body.put_u8(if s.is_keyframe { 0x80 } else { 0x00 });
         body.extend_from_slice(&s.data);
-        rel_ts = rel_ts.saturating_add(s.duration_ms as i16);
+    }
+
+    let base_audio_dts = audio.first().map(|a| a.dts_ms).unwrap_or(0);
+    for a in audio {
+        // SimpleBlock (0xA3): track(0x82=audio) + rel_dts(i16) + flags(0x80) + payload
+        let block_len = 4 + a.data.len();
+        body.put_u8(0xA3);
+        write_vint_size(&mut body, block_len);
+        body.put_u8(0x82); // Track 2 (Audio)
+        let rel_dts = a
+            .dts_ms
+            .saturating_sub(base_audio_dts)
+            .min(i16::MAX as u64) as i16;
+        body.put_i16(rel_dts);
+        body.put_u8(0x80);
+        body.extend_from_slice(&a.data);
     }
 
     let mut out = BytesMut::with_capacity(8 + body.len());
@@ -616,17 +641,20 @@ fn build_ebml_cluster(cluster_timecode_ms: u64, samples: &[Fmp4Sample]) -> Vec<u
     out.to_vec()
 }
 
-fn parse_ebml_cluster_frames(cluster: &[u8]) -> Vec<(bool, Bytes)> {
-    let mut frames = Vec::new();
-    // Search for SimpleBlock (0xA3) inside cluster after Cluster header + Timecode
+fn parse_ebml_cluster_frames_av(
+    cluster: &[u8],
+    base_dts_ms: u64,
+    total_duration_ms: u32,
+) -> (Vec<Fmp4Sample>, Vec<AudioSample>) {
+    let mut raw_video = Vec::new();
+    let mut audio = Vec::new();
     let mut pos = 0usize;
     if cluster.len() < 16 || &cluster[0..4] != &[0x1F, 0x43, 0xB6, 0x75] {
-        return frames;
+        return (Vec::new(), audio);
     }
     pos += 4;
     let (_, sz_len) = read_vint(&cluster[pos..]);
     pos += sz_len;
-    // Skip Timecode (0xE7 0x88 <8 bytes>)
     if pos + 10 <= cluster.len() && cluster[pos] == 0xE7 && cluster[pos + 1] == 0x88 {
         pos += 10;
     }
@@ -640,12 +668,40 @@ fn parse_ebml_cluster_frames(cluster: &[u8]) -> Vec<(bool, Bytes)> {
         if blk_len < 4 || pos + blk_len > cluster.len() {
             break;
         }
+        let track = cluster[pos];
+        let ts16 = i16::from_be_bytes([cluster[pos + 1], cluster[pos + 2]]);
         let is_kf = (cluster[pos + 3] & 0x80) != 0;
         let payload = Bytes::copy_from_slice(&cluster[pos + 4..pos + blk_len]);
-        frames.push((is_kf, payload));
+        if track == 0x82 {
+            audio.push(AudioSample {
+                dts_ms: base_dts_ms + (ts16.max(0) as u64),
+                data: payload,
+            });
+        } else {
+            raw_video.push((is_kf, ts16 as i32, payload));
+        }
         pos += blk_len;
     }
-    frames
+
+    let count = raw_video.len().max(1) as u32;
+    let base_dur = (total_duration_ms / count).max(1);
+    let rem = total_duration_ms % count;
+    let video = raw_video
+        .into_iter()
+        .enumerate()
+        .map(|(i, (is_kf, cts, payload))| {
+            let dur = if (i as u32) < rem { base_dur + 1 } else { base_dur };
+            Fmp4Sample {
+                duration_ms: dur,
+                is_keyframe: i == 0 || is_kf,
+                is_bframe: cts > 0,
+                cts_offset: cts,
+                data: payload,
+            }
+        })
+        .collect();
+
+    (video, audio)
 }
 
 fn read_vint(b: &[u8]) -> (usize, usize) {

@@ -2,7 +2,7 @@ use crate::abr::{generate_master_playlist_with_file, infer_abr_group, AbrRenditi
 use crate::drm::{DrmConfig, KeyStorageMode};
 use crate::dvr::{DvrConfig, DvrEngine};
 use crate::flv::{encode_flv_tag, flv_stream_header, GopCache};
-use crate::fmp4::Fmp4Sample;
+use crate::fmp4::{AudioSample, Fmp4Sample};
 use crate::llhls::{LlHlsConfig, LlHlsMuxer};
 use crate::mpegts::MpegTsMuxer;
 use crate::normalizer::BFrameNormalizer;
@@ -57,6 +57,7 @@ pub struct StreamContext {
     pub dvr: Arc<RwLock<DvrEngine>>,
     pub video_seq_header: RwLock<Bytes>,
     pub gop_samples: RwLock<Vec<Fmp4Sample>>,
+    pub gop_audio_samples: RwLock<Vec<AudioSample>>,
     pub gop_start_epoch_ms: AtomicU64,
     pub video_codec: RwLock<VideoCodec>,
     pub audio_codec: RwLock<AudioCodec>,
@@ -114,6 +115,7 @@ impl StreamContext {
             normalizer: RwLock::new(BFrameNormalizer::new()),
             video_seq_header: RwLock::new(Bytes::new()),
             gop_samples: RwLock::new(Vec::with_capacity(128)),
+            gop_audio_samples: RwLock::new(Vec::with_capacity(256)),
             gop_start_epoch_ms: AtomicU64::new(0),
             video_codec: RwLock::new(VideoCodec::H264),
             audio_codec: RwLock::new(AudioCodec::Aac),
@@ -477,7 +479,8 @@ impl MediaPipeline {
                         let start_ms = ctx.gop_start_epoch_ms.swap(now_ms, Ordering::Relaxed);
                         let dur_ms = now_ms.saturating_sub(start_ms).max(500) as u32;
                         let finished_gop = std::mem::take(&mut *gop_buf);
-                        ctx.dvr.write().await.write_gop(start_ms, dur_ms, &finished_gop);
+                        let finished_audio = std::mem::take(&mut *ctx.gop_audio_samples.write().await);
+                        ctx.dvr.write().await.write_gop_av(start_ms, dur_ms, &finished_gop, &finished_audio);
                     }
                     if gop_buf.is_empty() {
                         ctx.gop_start_epoch_ms.store(now_ms, Ordering::Relaxed);
@@ -500,10 +503,13 @@ impl MediaPipeline {
 
                 if a.is_sequence_header {
                     *ctx.raw_audio_seq.write().await = Some(raw_tag.clone());
-                    ctx.llhls
-                        .write()
-                        .await
-                        .set_audio_sequence_header_with_codec(a.codec, &a.payload);
+                    {
+                        let mut ll = ctx.llhls.write().await;
+                        ll.set_audio_sequence_header_with_codec(a.codec, &a.payload);
+                        if let Some(cfg) = &ll.audio_cfg {
+                            ctx.dvr.write().await.audio_sample_rate = cfg.sample_rate;
+                        }
+                    }
                     {
                         let mut ts = ctx.mpegts.write().await;
                         ts.set_audio_codec(a.codec);
@@ -519,6 +525,10 @@ impl MediaPipeline {
                         }
                         ll.push_audio_frame(a.dts_ms as u64, &a.payload);
                     }
+                    ctx.gop_audio_samples.write().await.push(AudioSample {
+                        dts_ms: a.dts_ms as u64,
+                        data: a.payload.clone(),
+                    });
                     {
                         let mut ts = ctx.mpegts.write().await;
                         ts.set_audio_codec(a.codec);
