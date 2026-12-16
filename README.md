@@ -1,7 +1,7 @@
 # nginx-rtmp-v2-kubo
 
 [![Release](https://img.shields.io/github/v/release/kubolive/nginx-rtmp-v2-kubo)](https://github.com/kubolive/nginx-rtmp-v2-kubo/releases)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 [![Wiki](https://img.shields.io/badge/Docs-Wiki-green.svg)](https://github.com/kubolive/nginx-rtmp-v2-kubo/wiki)
 
@@ -90,6 +90,6 @@ cargo test --workspace
 
 Copyright (C) 2026 **Kubo Network**
 
-This program is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+This Source Code Form is subject to the terms of the [Mozilla Public License, v. 2.0 (MPL-2.0)](LICENSE). If a copy of the MPL was not distributed with this file, you can obtain one at https://mozilla.org/MPL/2.0/.
 
-**Commercial License:** Need a commercial license without AGPL-3.0 copyleft obligations for proprietary / closed-source deployments? Please contact **Kubo Network** at [kubolivechannel@gmail.com](mailto:kubolivechannel@gmail.com).
+**Commercial License:** Enterprises may freely use `nginx-rtmp-v2-kubo` alongside proprietary/closed-source applications under `MPL-2.0`. However, any modifications to the covered source files themselves must remain under `MPL-2.0`. Need a commercial license to modify and distribute covered files in closed-source form? Please contact **Kubo Network** at [kubolivechannel@gmail.com](mailto:kubolivechannel@gmail.com).
