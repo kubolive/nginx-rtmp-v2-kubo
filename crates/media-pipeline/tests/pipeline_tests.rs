@@ -246,7 +246,9 @@ fn test_mkv_idx_dvr_recovery_catchup_and_timeshift() {
     assert!(vod.contains("#EXT-X-PLAYLIST-TYPE:VOD"));
     assert!(vod.contains("#EXT-X-DISCONTINUITY"));
     assert!(vod.contains("#EXT-X-ENDLIST"));
-    assert!(vod.contains("/archive/live/cam1/gop_1.m4s"));
+    assert!(vod.contains("/archive/live/cam1/seg_1734100000_00000001.m4s"));
+    assert_eq!(media_pipeline::dvr::parse_archive_segment_seq("seg_1734100000_00000001.m4s"), Some(1));
+    assert_eq!(media_pipeline::dvr::parse_archive_segment_seq("gop_1.m4s"), Some(1));
 
     // Verify Timeshift sliding window playlist
     assert_eq!(parse_timeshift_filename("index_5.m3u8"), Some(5));

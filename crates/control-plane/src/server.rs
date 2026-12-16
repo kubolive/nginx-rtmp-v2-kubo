@@ -6,7 +6,9 @@ use media_pipeline::dash::{
     serve_dash_segment, DashManifestParams,
 };
 use media_pipeline::drm::KeyStorageMode;
-use media_pipeline::dvr::{parse_dvr_index_filename, parse_timeshift_filename, DvrConfig};
+use media_pipeline::dvr::{
+    parse_archive_segment_seq, parse_dvr_index_filename, parse_timeshift_filename, DvrConfig,
+};
 use media_pipeline::llhls::{await_llhls_playlist, LlHlsConfig};
 use media_pipeline::relay::{RelayConfig, RelayStatusEntry};
 use media_pipeline::router::{unix_now_ms, unix_now_sec};
@@ -1068,12 +1070,10 @@ pub async fn handle_http_conn(
                 if !dvr.config.enabled && dvr.is_empty() {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
-                if let Some(seq_s) = file.strip_prefix("gop_").and_then(|s| s.strip_suffix(".m4s")) {
-                    if let Ok(gop_seq) = seq_s.parse::<u64>() {
-                        if let Some(bytes) = dvr.read_archive_gop_fmp4(gop_seq) {
-                            let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=31536000, immutable\r\n");
-                            return send_response_ex(&mut writer, "200 OK", "video/iso.segment", &bytes, &hdrs).await;
-                        }
+                if let Some(gop_seq) = parse_archive_segment_seq(file) {
+                    if let Some(bytes) = dvr.read_archive_gop_fmp4(gop_seq) {
+                        let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=31536000, immutable\r\n");
+                        return send_response_ex(&mut writer, "200 OK", "video/iso.segment", &bytes, &hdrs).await;
                     }
                 }
             }

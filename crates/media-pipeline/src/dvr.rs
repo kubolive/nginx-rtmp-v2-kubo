@@ -444,7 +444,7 @@ impl DvrEngine {
             }
             out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
-            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
+            out.push_str(&format!("/archive/{}/{}/seg_{}_{:08}.m4s\n", self.app, self.stream, g.start_epoch_ms / 1000, g.gop_seq));
             prev_end = Some(g.start_epoch_ms + g.duration_ms as u64);
         }
 
@@ -531,7 +531,7 @@ impl DvrEngine {
             }
             out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
-            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
+            out.push_str(&format!("/archive/{}/{}/seg_{}_{:08}.m4s\n", self.app, self.stream, g.start_epoch_ms / 1000, g.gop_seq));
         }
         out
     }
@@ -680,6 +680,18 @@ pub fn parse_timeshift_filename(filename: &str) -> Option<u64> {
         return None;
     }
     inner.parse::<u64>().ok()
+}
+
+pub fn parse_archive_segment_seq(filename: &str) -> Option<u64> {
+    if let Some(inner) = filename.strip_prefix("seg_").and_then(|s| s.strip_suffix(".m4s")) {
+        if let Some((_, seq_s)) = inner.split_once('_') {
+            return seq_s.parse::<u64>().ok();
+        }
+    }
+    filename
+        .strip_prefix("gop_")
+        .and_then(|s| s.strip_suffix(".m4s"))
+        .and_then(|s| s.parse::<u64>().ok())
 }
 
 pub fn format_iso8601_utc(epoch_ms: u64) -> String {
