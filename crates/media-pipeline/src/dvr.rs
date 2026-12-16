@@ -267,9 +267,6 @@ impl DvrEngine {
     pub fn recover_from_disk(&mut self) -> usize {
         self.timeline.clear();
         self.seq_index.clear();
-        if !self.config.enabled {
-            return 0;
-        }
         let root = self.base_stream_dir();
         let mut idx_files = Vec::new();
         if root.exists() {
