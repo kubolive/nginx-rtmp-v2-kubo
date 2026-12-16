@@ -992,6 +992,14 @@ pub async fn handle_http_conn(
                 return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"Invalid or expired play token").await;
             }
             if let Some(ctx) = state.pipeline.streams.get(&format!("{app}/{stream_name}")) {
+                if file == "init.mp4" {
+                    let vcodec = *ctx.video_codec.read().await;
+                    let w = ctx.width.load(Ordering::Relaxed) as u32;
+                    let h = ctx.height.load(Ordering::Relaxed) as u32;
+                    let vseq = ctx.video_seq_header.read().await.clone();
+                    let init = media_pipeline::build_init_mp4_av(vcodec, w, h, &vseq, None, None);
+                    return send_cors_response(&mut writer, &cors_hdr, "200 OK", "video/mp4", &init).await;
+                }
                 let mut dvr = ctx.dvr.write().await;
                 if !dvr.config.enabled {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;

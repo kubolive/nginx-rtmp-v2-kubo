@@ -36,7 +36,7 @@ impl Default for DvrConfig {
             cache_max_mb: 256,
             retention_hours: 72,
             max_disk_gb: 100.0,
-            timeshift_window_gops: 8,
+            timeshift_window_gops: 24,
         }
     }
 }
@@ -326,7 +326,7 @@ impl DvrEngine {
         out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n");
         out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
         out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", matched[0].gop_seq));
-        out.push_str(&format!("#EXT-X-MAP:URI=\"/hls/{}/{}/init.mp4\"\n", self.app, self.stream));
+        out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
 
         let mut prev_end: Option<u64> = None;
         for g in matched {
@@ -352,7 +352,7 @@ impl DvrEngine {
             return None;
         }
         let virtual_now_ms = now_ms.saturating_sub(offset_sec * 1000);
-        let win_count = self.config.timeshift_window_gops.max(2);
+        let win_count = self.config.timeshift_window_gops.max(12);
         let candidates: Vec<&GopEntry> = self
             .timeline
             .range(..=virtual_now_ms)
@@ -375,7 +375,7 @@ impl DvrEngine {
         out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
         out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
         out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", window[0].gop_seq));
-        out.push_str(&format!("#EXT-X-MAP:URI=\"/hls/{}/{}/init.mp4\"\n", self.app, self.stream));
+        out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
 
         for g in window {
             if g.discontinuity {
@@ -441,7 +441,9 @@ impl DvrEngine {
         if samples.is_empty() {
             return None;
         }
-        let frag = build_media_fragment(gop_seq as u32, entry.start_epoch_ms, &samples);
+        let first_epoch_ms = self.timeline.keys().next().copied().unwrap_or(entry.start_epoch_ms);
+        let rel_dts_ms = entry.start_epoch_ms.saturating_sub(first_epoch_ms);
+        let frag = build_media_fragment(gop_seq as u32, rel_dts_ms, &samples);
         self.insert_ram_cache(gop_seq, frag.clone());
         if let Some(c_dir) = &self.config.cache_dir {
             let _ = std::fs::create_dir_all(c_dir);
