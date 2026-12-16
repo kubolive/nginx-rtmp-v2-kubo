@@ -129,6 +129,17 @@ impl DvrEngine {
         samples: &[Fmp4Sample],
         audio: &[AudioSample],
     ) {
+        self.write_gop_av_ex(start_epoch_ms, duration_ms, samples, audio, None);
+    }
+
+    pub fn write_gop_av_ex(
+        &mut self,
+        start_epoch_ms: u64,
+        duration_ms: u32,
+        samples: &[Fmp4Sample],
+        audio: &[AudioSample],
+        explicit_discontinuity: Option<bool>,
+    ) {
         if !self.config.enabled || samples.is_empty() {
             return;
         }
@@ -140,10 +151,11 @@ impl DvrEngine {
         let gop_seq = self.next_gop_seq;
         self.next_gop_seq += 1;
 
-        let discontinuity = self
-            .last_gop_end_ms
-            .map(|prev_end| start_epoch_ms.saturating_sub(prev_end) > 500)
-            .unwrap_or(false);
+        let discontinuity = explicit_discontinuity.unwrap_or_else(|| {
+            self.last_gop_end_ms
+                .map(|prev_end| start_epoch_ms.saturating_sub(prev_end) > 500)
+                .unwrap_or(false)
+        });
         self.last_gop_end_ms = Some(start_epoch_ms + duration_ms as u64);
 
         let cluster = build_ebml_cluster_av(start_epoch_ms, samples, audio);

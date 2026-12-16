@@ -60,6 +60,9 @@ pub struct StreamContext {
     pub gop_audio_samples: RwLock<Vec<AudioSample>>,
     pub gop_start_epoch_ms: AtomicU64,
     pub gop_start_pts_ms: AtomicU64,
+    pub dvr_anchor_wall_ms: AtomicU64,
+    pub dvr_anchor_dts_ms: AtomicU64,
+    pub dvr_pending_disc: std::sync::atomic::AtomicBool,
     pub video_codec: RwLock<VideoCodec>,
     pub audio_codec: RwLock<AudioCodec>,
     pub width: AtomicU64,
@@ -119,6 +122,9 @@ impl StreamContext {
             gop_audio_samples: RwLock::new(Vec::with_capacity(256)),
             gop_start_epoch_ms: AtomicU64::new(0),
             gop_start_pts_ms: AtomicU64::new(0),
+            dvr_anchor_wall_ms: AtomicU64::new(0),
+            dvr_anchor_dts_ms: AtomicU64::new(0),
+            dvr_pending_disc: std::sync::atomic::AtomicBool::new(false),
             video_codec: RwLock::new(VideoCodec::H264),
             audio_codec: RwLock::new(AudioCodec::Aac),
             width: AtomicU64::new(0),
@@ -350,6 +356,8 @@ impl MediaPipeline {
                 .swap(session_id, Ordering::SeqCst);
             if old_id != session_id {
                 self.kicked_sessions.insert(old_id, full.clone());
+                existing.dvr_anchor_wall_ms.store(0, Ordering::Relaxed);
+                existing.dvr_pending_disc.store(true, Ordering::Relaxed);
             }
             return Arc::clone(&existing);
         }
@@ -474,24 +482,41 @@ impl MediaPipeline {
                         ts.push_video_frame(&norm, &mut llhls.drm);
                     }
 
-                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (min 500ms GOP to avoid 0.1s micro-cuts)
+                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (strictly anchored to encoder DTS)
+                    if ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed) == 0 {
+                        ctx.dvr_anchor_wall_ms.store(now_ms, Ordering::Relaxed);
+                        ctx.dvr_anchor_dts_ms.store(norm.dts_ms, Ordering::Relaxed);
+                    }
                     let mut gop_buf = ctx.gop_samples.write().await;
-                    let cur_start = ctx.gop_start_epoch_ms.load(Ordering::Relaxed);
                     let cur_pts = ctx.gop_start_pts_ms.load(Ordering::Relaxed);
+                    let pts_reset = norm.dts_ms < cur_pts;
                     let pts_elapsed = norm.dts_ms.saturating_sub(cur_pts);
-                    let wall_elapsed = now_ms.saturating_sub(cur_start);
-                    if norm.is_keyframe && !gop_buf.is_empty() && (pts_elapsed >= 500 || wall_elapsed >= 500) {
-                        let start_ms = ctx.gop_start_epoch_ms.swap(now_ms, Ordering::Relaxed);
+                    if norm.is_keyframe && !gop_buf.is_empty() && (pts_elapsed >= 500 || pts_reset) {
                         let start_pts = ctx.gop_start_pts_ms.swap(norm.dts_ms, Ordering::Relaxed);
-                        let pts_dur = norm.dts_ms.saturating_sub(start_pts);
-                        let dur_ms = if pts_dur >= 500 && pts_dur <= 60_000 {
-                            pts_dur as u32
-                        } else {
-                            now_ms.saturating_sub(start_ms).max(500) as u32
-                        };
+                        let anchor_wall = ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed);
+                        let anchor_dts = ctx.dvr_anchor_dts_ms.load(Ordering::Relaxed);
+                        let gop_epoch_ms = anchor_wall + start_pts.saturating_sub(anchor_dts);
                         let finished_gop = std::mem::take(&mut *gop_buf);
                         let finished_audio = std::mem::take(&mut *ctx.gop_audio_samples.write().await);
-                        ctx.dvr.write().await.write_gop_av(start_ms, dur_ms, &finished_gop, &finished_audio);
+                        let dur_ms = if pts_reset || pts_elapsed > 60_000 {
+                            (finished_gop.len() as u32 * 33).max(500)
+                        } else {
+                            pts_elapsed as u32
+                        };
+                        let disc = ctx.dvr_pending_disc.swap(false, Ordering::Relaxed);
+                        ctx.dvr.write().await.write_gop_av_ex(
+                            gop_epoch_ms,
+                            dur_ms,
+                            &finished_gop,
+                            &finished_audio,
+                            Some(disc),
+                        );
+                        if pts_reset || pts_elapsed > 15_000 {
+                            // Re-anchor wallclock on PTS reset / reconnect and flag next GOP as discontinuity
+                            ctx.dvr_anchor_wall_ms.store(now_ms, Ordering::Relaxed);
+                            ctx.dvr_anchor_dts_ms.store(norm.dts_ms, Ordering::Relaxed);
+                            ctx.dvr_pending_disc.store(true, Ordering::Relaxed);
+                        }
                     }
                     if gop_buf.is_empty() {
                         ctx.gop_start_epoch_ms.store(now_ms, Ordering::Relaxed);
