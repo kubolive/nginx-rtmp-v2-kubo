@@ -287,18 +287,40 @@ impl DvrEngine {
         }
         idx_files.sort();
 
-        let mut max_seq = 0u64;
+        let mut raw_entries: Vec<GopEntry> = Vec::new();
         for idx_path in idx_files {
             let mkv_path = idx_path.with_extension("mkv");
             if let Ok(bytes) = std::fs::read(&idx_path) {
                 for chunk in bytes.chunks_exact(IDX_RECORD_SIZE) {
                     if let Some(entry) = decode_idx_record(chunk, mkv_path.clone()) {
-                        max_seq = max_seq.max(entry.gop_seq);
-                        self.seq_index.insert(entry.gop_seq, entry.start_epoch_ms);
-                        self.timeline.insert(entry.start_epoch_ms, entry);
+                        raw_entries.push(entry);
                     }
                 }
             }
+        }
+        raw_entries.sort_by_key(|e| e.gop_seq);
+
+        let mut max_seq = 0u64;
+        let mut prev_opt: Option<GopEntry> = None;
+        for mut entry in raw_entries {
+            if let Some(prev) = &prev_opt {
+                if entry.gop_seq == prev.gop_seq + 1 && entry.mkv_path == prev.mkv_path {
+                    let expected_start = prev.start_epoch_ms + prev.duration_ms as u64;
+                    let overlap = entry.start_epoch_ms + 200 < expected_start;
+                    let batch_jump = entry.start_epoch_ms > expected_start + 2_000
+                        && entry.start_epoch_ms < expected_start + 10_000;
+                    if overlap || batch_jump {
+                        entry.start_epoch_ms = expected_start;
+                        entry.discontinuity = false;
+                    } else if entry.start_epoch_ms.saturating_sub(expected_start) <= 500 {
+                        entry.discontinuity = false;
+                    }
+                }
+            }
+            max_seq = max_seq.max(entry.gop_seq);
+            self.seq_index.insert(entry.gop_seq, entry.start_epoch_ms);
+            self.timeline.insert(entry.start_epoch_ms, entry.clone());
+            prev_opt = Some(entry);
         }
         self.next_gop_seq = max_seq + 1;
         self.timeline.len()
