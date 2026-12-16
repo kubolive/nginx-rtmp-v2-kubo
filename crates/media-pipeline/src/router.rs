@@ -470,11 +470,12 @@ impl MediaPipeline {
                         ts.push_video_frame(&norm, &mut llhls.drm);
                     }
 
-                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary
+                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (min 500ms GOP to avoid 0.1s micro-cuts)
                     let mut gop_buf = ctx.gop_samples.write().await;
-                    if norm.is_keyframe && !gop_buf.is_empty() {
+                    let cur_start = ctx.gop_start_epoch_ms.load(Ordering::Relaxed);
+                    if norm.is_keyframe && !gop_buf.is_empty() && now_ms.saturating_sub(cur_start) >= 500 {
                         let start_ms = ctx.gop_start_epoch_ms.swap(now_ms, Ordering::Relaxed);
-                        let dur_ms = now_ms.saturating_sub(start_ms).max(100) as u32;
+                        let dur_ms = now_ms.saturating_sub(start_ms).max(500) as u32;
                         let finished_gop = std::mem::take(&mut *gop_buf);
                         ctx.dvr.write().await.write_gop(start_ms, dur_ms, &finished_gop);
                     }

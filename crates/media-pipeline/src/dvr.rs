@@ -424,11 +424,13 @@ impl DvrEngine {
         f.read_exact(&mut cluster_buf).ok()?;
 
         let frames = parse_ebml_cluster_frames(&cluster_buf);
+        let frame_count = frames.len().max(1) as u32;
+        let per_frame_ms = (entry.duration_ms / frame_count).max(1);
         let samples: Vec<Fmp4Sample> = frames
             .into_iter()
             .enumerate()
             .map(|(i, (is_kf, payload))| Fmp4Sample {
-                duration_ms: (entry.duration_ms / 1).max(33),
+                duration_ms: per_frame_ms,
                 is_keyframe: i == 0 || is_kf,
                 is_bframe: false,
                 cts_offset: 0,
