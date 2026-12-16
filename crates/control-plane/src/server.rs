@@ -558,6 +558,7 @@ pub async fn handle_http_conn(
             let tok = cfg.compute_token(&req.stream, exp, &req.format, ip);
             let ext_file = match req.format.as_str() {
                 "llhls" => "master_ll.m3u8",
+                "fmp4" => "playlist.m3u8",
                 "dash" => "manifest.mpd",
                 "flv" => "flv",
                 _ => "index.m3u8",
@@ -724,6 +725,7 @@ pub async fn handle_http_conn(
         let mapped = match raw_segs[4] {
             "hls" => "index.m3u8",
             "llhls" => "master_ll.m3u8",
+            "fmp4" => "playlist.m3u8",
             "dash" => "manifest.mpd",
             other => other,
         };
@@ -741,7 +743,7 @@ pub async fn handle_http_conn(
     if let Some((is_legacy_dash, app, target, file, req_tok, req_exp)) = media_route {
         let allowed_fmts: &[&str] = match file {
             "master_ll.m3u8" => &["llhls"],
-            "fmp4.m3u8" => &["fmp4", "hls", "llhls"],
+            "playlist.m3u8" => &["fmp4", "hls", "llhls"],
             "manifest.mpd" | "clearkey" => &["dash"],
             f if f.starts_with("dash_init") || f.starts_with("dash_seg_") => &["dash"],
             "index.m3u8" | "master.m3u8" => &["hls"],
@@ -856,7 +858,7 @@ pub async fn handle_http_conn(
                     }
                     return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/vnd.apple.mpegurl", m3u8.as_bytes()).await;
                 }
-                if file == "fmp4.m3u8" {
+                if file == "playlist.m3u8" {
                     ctx.touch_hls_viewer(&client_ip);
                     let ll = ctx.llhls.read().await;
                     let mut m3u8 = ll.render_fmp4_playlist(unix_now_ms(), &client_ip);
