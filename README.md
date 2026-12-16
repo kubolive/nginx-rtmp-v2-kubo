@@ -1,6 +1,11 @@
 # nginx-rtmp-v2-kubo
 
-High-performance pure-Rust rewrite of `nginx-rtmp-module` (`ngx_rtmp_rs_module`), built as a drop-in NGINX module (`NGX_CORE_MODULE`) with zero-copy media fan-out, multi-protocol packaging, pure-Rust RTMP Relay (Pull & Push), DRM/ClearKey rotation, MKV/IDX DVR, Play Token authentication, A/B Slot OTA updates, and a lightweight embedded Web Control Panel.
+[![Release](https://img.shields.io/github/v/release/kubolive/nginx-rtmp-v2-kubo)](https://github.com/kubolive/nginx-rtmp-v2-kubo/releases)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Wiki](https://img.shields.io/badge/Docs-Wiki-green.svg)](https://github.com/kubolive/nginx-rtmp-v2-kubo/wiki)
+
+High-performance pure-Rust rewrite of `nginx-rtmp-module` (`ngx_rtmp_rs_module`), built as a drop-in NGINX module (`NGX_CORE_MODULE`) with zero-copy media fan-out, multi-protocol packaging, pure-Rust RTMP/RTMPS Relay (Pull & Push), DRM/ClearKey rotation, MKV/IDX DVR, Play Token authentication, A/B Slot OTA updates, and a lightweight embedded Web Control Panel.
 
 > **Full Documentation:** See the [**Project Wiki**](https://github.com/kubolive/nginx-rtmp-v2-kubo/wiki) for detailed guides on installation, directives, streaming URLs, Relay, DRM/Play Token, OTA updates, and REST APIs.
 
@@ -8,14 +13,15 @@ High-performance pure-Rust rewrite of `nginx-rtmp-module` (`ngx_rtmp_rs_module`)
 
 ## Features
 
-- **RTMP / E-RTMP Ingest (`0.0.0.0:1935`)**: H.264, H.265 (HEVC), AV1, VP9 + AAC/Opus/MP3, B-frame DTS/PTS normalizer, and connection/idle watchdog.
+- **RTMP / E-RTMP Ingest (`0.0.0.0:1935`)**: H.264, H.265 (HEVC), AV1, VP9 + AAC, Opus, MP3, and **AC-3 / E-AC-3 passthrough**, B-frame DTS/PTS normalizer, and connection/idle watchdog.
 - **Multi-Protocol Live Delivery**:
   - **HTTP-FLV** (`/{app}/{stream}.flv`)
   - **HLS (MPEG-TS)** (`/{app}/{stream}/index.m3u8`)
+  - **HLS (Standard fMP4)** (`/{app}/{stream}/playlist.m3u8`) — Opus (`dOps`), AC-3 (`dac3`), E-AC-3 (`dec3`)
   - **LL-HLS (fMP4)** (`/{app}/{stream}/master_ll.m3u8`)
   - **MPEG-DASH (ClearKey `cenc`)** (`/{app}/{stream}/manifest.mpd`)
   - **ABR Master** (`/{app}/{base}/master.m3u8`) with live FPS, bitrate, and resolution
-- **Pure-Rust RTMP Relay (Pull & Push)**: Pull remote RTMP sources into local pipelines and restream local streams to external RTMP targets with auto-reconnect (no external `ffmpeg` needed).
+- **Pure-Rust RTMP & RTMPS Relay (Pull & Push)**: Pull remote `rtmp://` / `rtmps://` sources into local pipelines and restream local streams to external RTMP/RTMPS targets (YouTube, Facebook Live) with auto-reconnect (no external `ffmpeg` needed).
 - **DRM & Play Token**: HLS/LL-HLS `AES-128` & `SAMPLE-AES-CBCS`, DASH `ClearKey` rotation, HMAC-SHA256 expiring tokens (`?token=&exp=` or path-based), CORS, and per-stream ACL.
 - **DVR & Timeshift**: Hourly `.mkv` + `.idx` recording with SSD/RAM cache, backup mirror fallback, instant VOD catchup, and live timeshift.
 - **Embedded Web Control Panel (`/panel`)**: Self-hosted Vanilla HTML5/CSS/JS + FontAwesome (~61 KB minified UI), 1s SSE telemetry, hash routing (`#/streams`, `#/relay`, etc.), and NGINX `nginx -t` / `SIGHUP` reload.
