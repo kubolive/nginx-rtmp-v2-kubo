@@ -371,8 +371,17 @@ impl DvrEngine {
         Some(out)
     }
 
-    /// Live DVR Sliding Window (`?dvr=<seconds>`).
+    /// Live DVR Sliding Window (`?dvr=<seconds>`, supports `?_HLS_skip=YES` delta updates).
     pub fn build_live_dvr_playlist(&self, now_ms: u64, window_sec: u64) -> Option<String> {
+        self.build_live_dvr_playlist_opts(now_ms, window_sec, false)
+    }
+
+    pub fn build_live_dvr_playlist_opts(
+        &self,
+        now_ms: u64,
+        window_sec: u64,
+        delta_skip: bool,
+    ) -> Option<String> {
         if !self.config.enabled || self.timeline.is_empty() {
             return None;
         }
@@ -381,31 +390,75 @@ impl DvrEngine {
         if matched.is_empty() {
             return None;
         }
-        let max_dur = matched
+        Some(self.render_sliding_window_playlist(&matched, delta_skip))
+    }
+
+    fn render_sliding_window_playlist(&self, window: &[&GopEntry], delta_skip: bool) -> String {
+        let max_dur = window
             .iter()
             .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
             .max()
             .unwrap_or(4)
             .max(1);
+
+        let first_seq = window[0].gop_seq;
+        let base_disc_seq = self
+            .timeline
+            .values()
+            .take_while(|g| g.gop_seq < first_seq)
+            .filter(|g| g.discontinuity)
+            .count() as u64;
+
+        let keep_tail = 10usize;
+        let can_skip = delta_skip && window.len() > keep_tail + 2;
+        let skip_count = if can_skip { window.len() - keep_tail } else { 0 };
+        let skipped_disc = if skip_count > 0 {
+            window[..skip_count].iter().filter(|g| g.discontinuity).count() as u64
+        } else {
+            0
+        };
+        let disc_seq = base_disc_seq + skipped_disc;
+        let can_skip_until = (max_dur * 6).max(24);
+        let hold_back = (max_dur * 3).max(6);
+
         let mut out = String::with_capacity(2048);
-        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        out.push_str(if can_skip { "#EXTM3U\n#EXT-X-VERSION:9\n" } else { "#EXTM3U\n#EXT-X-VERSION:7\n" });
         out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
-        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", matched[0].gop_seq));
+        out.push_str(&format!(
+            "#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL={can_skip_until}.0,CAN-SKIP-DATERANGES=YES,HOLD-BACK={hold_back}.0\n"
+        ));
+        out.push_str(&format!("#EXT-X-START:TIME-OFFSET=-{hold_back}.0,PRECISE=NO\n"));
+        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first_seq}\n"));
+        out.push_str(&format!("#EXT-X-DISCONTINUITY-SEQUENCE:{disc_seq}\n"));
+        if skip_count > 0 {
+            out.push_str(&format!("#EXT-X-SKIP:SKIPPED-SEGMENTS={skip_count}\n"));
+        }
         out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
-        for g in matched {
+
+        for g in &window[skip_count..] {
             if g.discontinuity {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
+                out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
             }
             out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
             out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
         }
-        Some(out)
+        out
     }
 
     /// Timeshift Live (`GET /timeshift/{app}/{stream}/index_{offset_sec}.m3u8`).
     /// Sliding window of the latest `timeshift_window_gops` GOPs ending before `now_ms - offset_sec * 1000`.
     pub fn build_timeshift_playlist(&self, now_ms: u64, offset_sec: u64) -> Option<String> {
+        self.build_timeshift_playlist_opts(now_ms, offset_sec, false)
+    }
+
+    pub fn build_timeshift_playlist_opts(
+        &self,
+        now_ms: u64,
+        offset_sec: u64,
+        delta_skip: bool,
+    ) -> Option<String> {
         if !self.config.enabled {
             return None;
         }
@@ -422,29 +475,7 @@ impl DvrEngine {
             return None;
         }
         let window: Vec<&GopEntry> = candidates.into_iter().rev().collect();
-        let max_dur = window
-            .iter()
-            .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
-            .max()
-            .unwrap_or(4)
-            .max(1);
-
-        let mut out = String::with_capacity(1024);
-        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
-        out.push_str(&format!("#EXT-X-TARGETDURATION:{max_dur}\n"));
-        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{}\n", window[0].gop_seq));
-        out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
-
-        for g in window {
-            if g.discontinuity {
-                out.push_str("#EXT-X-DISCONTINUITY\n");
-            }
-            out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
-            out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
-            out.push_str(&format!("/archive/{}/{}/gop_{}.m4s\n", self.app, self.stream, g.gop_seq));
-        }
-
-        Some(out)
+        Some(self.render_sliding_window_playlist(&window, delta_skip))
     }
 
     /// Reads a GOP Cluster from `.mkv` via `.idx` offset (with RAM/Disk cache + backup_dir fallback)

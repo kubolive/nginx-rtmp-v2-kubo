@@ -531,3 +531,43 @@ fn test_ac3_eac3_opus_fmp4_and_standard_fmp4_hls() {
     assert!(!fmp4_m3u8.contains("#EXT-X-PART"));
     assert!(!fmp4_m3u8.contains("#EXT-X-PRELOAD-HINT"));
 }
+
+#[test]
+fn test_timeshift_rfc8216bis_discontinuity_and_delta_skip() {
+    use media_pipeline::DvrEngine;
+
+    let dir = std::env::temp_dir().join("ngx_rtmp_rs_timeshift_rfc8216bis");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut dvr = DvrEngine::new("live", "ts_test", dir.clone());
+    dvr.config.enabled = true;
+    dvr.config.timeshift_window_gops = 14;
+
+    let base_ms = 1_765_864_800_000u64;
+    let sample = vec![Fmp4Sample {
+        duration_ms: 2000,
+        is_keyframe: true,
+        is_bframe: false,
+        cts_offset: 0,
+        data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 0x88]),
+    }];
+
+    // Write 16 GOPs; GOP 1 has a 5s gap (discontinuity) so it falls before the 14-GOP window (2..16)
+    for i in 0..16u64 {
+        let gap = if i >= 1 { 5000 } else { 0 };
+        dvr.write_gop(base_ms + i * 2000 + gap, 2000, &sample);
+    }
+
+    let now_ms = base_ms + 16 * 2000 + 5000;
+    let full = dvr.build_timeshift_playlist_opts(now_ms, 0, false).unwrap();
+    assert!(full.contains("#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL="));
+    assert!(full.contains("#EXT-X-START:TIME-OFFSET=-"));
+    assert!(full.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1"));
+    assert!(full.contains("#EXT-X-PROGRAM-DATE-TIME:"));
+
+    let delta = dvr.build_timeshift_playlist_opts(now_ms, 0, true).unwrap();
+    assert!(delta.contains("#EXT-X-VERSION:9"));
+    assert!(delta.contains("#EXT-X-SKIP:SKIPPED-SEGMENTS=4"));
+    assert!(delta.contains("#EXT-X-MAP:URI=\"/archive/live/ts_test/init.mp4\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
