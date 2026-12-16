@@ -41,6 +41,8 @@ pub enum AudioCodec {
     Aac,
     Opus,
     Mp3,
+    Ac3,
+    Eac3,
     Unknown(u8),
 }
 
@@ -50,7 +52,20 @@ impl AudioCodec {
             Self::Aac => "AAC",
             Self::Opus => "Opus",
             Self::Mp3 => "MP3",
+            Self::Ac3 => "AC-3",
+            Self::Eac3 => "E-AC-3",
             Self::Unknown(_) => "Unknown",
+        }
+    }
+
+    pub fn hls_codec_string(&self) -> &'static str {
+        match self {
+            Self::Aac => "mp4a.40.2",
+            Self::Opus => "Opus",
+            Self::Mp3 => "mp4a.40.34",
+            Self::Ac3 => "ac-3",
+            Self::Eac3 => "ec-3",
+            Self::Unknown(_) => "mp4a.40.2",
         }
     }
 }
@@ -250,6 +265,8 @@ pub fn parse_audio_tag(dts_ms: u32, data: Bytes) -> Result<AudioFrameInfo, RtmpE
             b"Opus" => AudioCodec::Opus,
             b"mp4a" => AudioCodec::Aac,
             b".mp3" => AudioCodec::Mp3,
+            b"ac-3" => AudioCodec::Ac3,
+            b"ec-3" => AudioCodec::Eac3,
             _ => AudioCodec::Unknown(sound_format),
         };
         Ok(AudioFrameInfo {

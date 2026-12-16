@@ -3,7 +3,7 @@
 
 use crate::drm::DrmManager;
 use bytes::{BufMut, Bytes, BytesMut};
-use rtmp_protocol::VideoCodec;
+use rtmp_protocol::{AudioCodec, VideoCodec};
 
 /// W3C ClearKey SystemID UUID: e2719d58-a985-b3c9-781a-b030af78d30e
 pub const CLEARKEY_SYSTEM_ID: [u8; 16] = [
@@ -31,6 +31,7 @@ pub struct Fmp4Sample {
 /// AAC `AudioSpecificConfig`-derived parameters for the fMP4 audio track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
+    pub codec: AudioCodec,
     pub asc: Vec<u8>,
     pub sample_rate: u32,
     pub channels: u16,
@@ -49,10 +50,33 @@ impl AudioConfig {
         let channels = ((asc[1] >> 3) & 0x0F) as u16;
         let sample_rate = *AAC_SAMPLE_RATES.get(sr_idx)?;
         Some(Self {
+            codec: AudioCodec::Aac,
             asc: asc.to_vec(),
             sample_rate,
             channels: if channels == 0 { 2 } else { channels },
         })
+    }
+
+    pub fn from_codec(codec: AudioCodec, seq_hdr: &[u8]) -> Option<Self> {
+        match codec {
+            AudioCodec::Aac => Self::from_asc(seq_hdr),
+            AudioCodec::Opus => {
+                let channels = seq_hdr.get(9).copied().unwrap_or(2).max(1) as u16;
+                Some(Self {
+                    codec,
+                    asc: seq_hdr.to_vec(),
+                    sample_rate: 48_000,
+                    channels,
+                })
+            }
+            AudioCodec::Ac3 | AudioCodec::Eac3 => Some(Self {
+                codec,
+                asc: seq_hdr.to_vec(),
+                sample_rate: 48_000,
+                channels: 6,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -276,24 +300,6 @@ fn build_audio_trak(a: &AudioConfig, scheme: ProtectionScheme) -> Vec<u8> {
     let dinf_body = build_box(b"dref", &dref);
     write_box(&mut minf, b"dinf", &dinf_body);
 
-    // esds: ES_Descriptor > DecoderConfigDescriptor > DecoderSpecificInfo(ASC) + SLConfig
-    let mut dsi = vec![0x05, a.asc.len() as u8];
-    dsi.extend_from_slice(&a.asc);
-    let mut dcd_body = vec![0x40, 0x15, 0x00, 0x00, 0x00];
-    dcd_body.extend_from_slice(&0u32.to_be_bytes()); // maxBitrate
-    dcd_body.extend_from_slice(&0u32.to_be_bytes()); // avgBitrate
-    dcd_body.extend_from_slice(&dsi);
-    let mut dcd = vec![0x04, dcd_body.len() as u8];
-    dcd.extend_from_slice(&dcd_body);
-    let mut es_body = vec![0x00, 0x02, 0x00];
-    es_body.extend_from_slice(&dcd);
-    es_body.extend_from_slice(&[0x06, 0x01, 0x02]);
-    let mut es = vec![0x03, es_body.len() as u8];
-    es.extend_from_slice(&es_body);
-    let mut esds = BytesMut::new();
-    esds.put_u32(0);
-    esds.extend_from_slice(&es);
-
     let mut entry = BytesMut::new();
     entry.put_bytes(0, 6);
     entry.put_u16(1); // data_reference_index
@@ -303,12 +309,57 @@ fn build_audio_trak(a: &AudioConfig, scheme: ProtectionScheme) -> Vec<u8> {
     entry.put_u16(0);
     entry.put_u16(0);
     entry.put_u32(a.sample_rate.min(65535) << 16);
-    write_box(&mut entry, b"esds", &esds);
+
+    let sample_tag: &[u8; 4] = match a.codec {
+        AudioCodec::Opus => {
+            let mut dops = BytesMut::with_capacity(11);
+            dops.put_u8(0); // Version
+            dops.put_u8(a.channels.min(255) as u8);
+            dops.put_u16(3840); // PreSkip (80ms @ 48kHz)
+            dops.put_u32(a.sample_rate);
+            dops.put_i16(0); // OutputGain
+            dops.put_u8(0); // ChannelMappingFamily
+            write_box(&mut entry, b"dOps", &dops);
+            b"Opus"
+        }
+        AudioCodec::Ac3 => {
+            let dac3 = if a.asc.len() >= 3 { &a.asc[..3] } else { &[0x10, 0x01, 0xE0] };
+            write_box(&mut entry, b"dac3", dac3);
+            b"ac-3"
+        }
+        AudioCodec::Eac3 => {
+            let dec3 = if a.asc.len() >= 5 { &a.asc[..] } else { &[0x04, 0x00, 0x20, 0x0F, 0x00] };
+            write_box(&mut entry, b"dec3", dec3);
+            b"ec-3"
+        }
+        _ => {
+            // esds: ES_Descriptor > DecoderConfigDescriptor > DecoderSpecificInfo(ASC) + SLConfig
+            let mut dsi = vec![0x05, a.asc.len() as u8];
+            dsi.extend_from_slice(&a.asc);
+            let mut dcd_body = vec![0x40, 0x15, 0x00, 0x00, 0x00];
+            dcd_body.extend_from_slice(&0u32.to_be_bytes());
+            dcd_body.extend_from_slice(&0u32.to_be_bytes());
+            dcd_body.extend_from_slice(&dsi);
+            let mut dcd = vec![0x04, dcd_body.len() as u8];
+            dcd.extend_from_slice(&dcd_body);
+            let mut es_body = vec![0x00, 0x02, 0x00];
+            es_body.extend_from_slice(&dcd);
+            es_body.extend_from_slice(&[0x06, 0x01, 0x02]);
+            let mut es = vec![0x03, es_body.len() as u8];
+            es.extend_from_slice(&es_body);
+            let mut esds = BytesMut::new();
+            esds.put_u32(0);
+            esds.extend_from_slice(&es);
+            write_box(&mut entry, b"esds", &esds);
+            b"mp4a"
+        }
+    };
+
     let mp4a = if scheme != ProtectionScheme::Clear {
-        write_box(&mut entry, b"sinf", &build_sinf(b"mp4a", scheme, false));
+        write_box(&mut entry, b"sinf", &build_sinf(sample_tag, scheme, false));
         build_box(b"enca", &entry)
     } else {
-        build_box(b"mp4a", &entry)
+        build_box(sample_tag, &entry)
     };
 
     let mut stbl = BytesMut::new();

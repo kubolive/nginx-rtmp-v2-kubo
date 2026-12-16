@@ -18,12 +18,7 @@ pub struct AbrRendition {
 impl AbrRendition {
     pub fn codec_string(&self) -> String {
         let v = self.video_codec.hls_codec_prefix();
-        let a = match self.audio_codec {
-            AudioCodec::Aac => "mp4a.40.2",
-            AudioCodec::Opus => "Opus",
-            AudioCodec::Mp3 => "mp4a.40.34",
-            AudioCodec::Unknown(_) => "mp4a.40.2",
-        };
+        let a = self.audio_codec.hls_codec_string();
         format!("{v},{a}")
     }
 }

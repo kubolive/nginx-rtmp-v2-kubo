@@ -6,6 +6,7 @@
 use crate::drm::DrmManager;
 use crate::normalizer::{NormalizedVideoFrame, SoftSegmentWindow};
 use bytes::{BufMut, Bytes, BytesMut};
+use rtmp_protocol::AudioCodec;
 use std::collections::{HashMap, VecDeque};
 
 const TS_PACKET_SIZE: usize = 188;
@@ -38,6 +39,7 @@ pub struct MpegTsMuxer {
     pat_pmt_cc: u8,
     nal_len_size: usize,
     sps_pps_annexb: Vec<u8>,
+    audio_codec: AudioCodec,
     aac_profile: u8,
     aac_sr_idx: u8,
     aac_channels: u8,
@@ -70,6 +72,7 @@ impl MpegTsMuxer {
             pat_pmt_cc: 0,
             nal_len_size: 4,
             sps_pps_annexb: Vec::new(),
+            audio_codec: AudioCodec::Aac,
             aac_profile: 1, // AAC-LC (object_type 2 - 1)
             aac_sr_idx: 4,  // 44100 Hz default
             aac_channels: 2,
@@ -139,6 +142,10 @@ impl MpegTsMuxer {
         self.sps_pps_annexb = out;
     }
 
+    pub fn set_audio_codec(&mut self, codec: AudioCodec) {
+        self.audio_codec = codec;
+    }
+
     /// Parses 2-byte AAC `AudioSpecificConfig` for ADTS header generation.
     pub fn set_audio_sequence_header(&mut self, asc: &[u8]) {
         if asc.len() < 2 {
@@ -177,11 +184,22 @@ impl MpegTsMuxer {
             return;
         }
         let pts90 = dts_ms * 90;
-        if payload.len() >= 2 && payload[0] == 0xFF && (payload[1] & 0xF0) == 0xF0 {
-            self.write_pes(AUDIO_PID, 0xC0, pts90, pts90, false, payload);
-        } else {
-            let adts = self.build_adts_frame(payload);
-            self.write_pes(AUDIO_PID, 0xC0, pts90, pts90, false, &adts);
+        match self.audio_codec {
+            AudioCodec::Ac3 | AudioCodec::Eac3 => {
+                // AC-3 / E-AC-3 passthrough uses private_stream_1 (0xBD) without ADTS
+                self.write_pes(AUDIO_PID, 0xBD, pts90, pts90, false, payload);
+            }
+            AudioCodec::Mp3 => {
+                self.write_pes(AUDIO_PID, 0xC0, pts90, pts90, false, payload);
+            }
+            _ => {
+                if payload.len() >= 2 && payload[0] == 0xFF && (payload[1] & 0xF0) == 0xF0 {
+                    self.write_pes(AUDIO_PID, 0xC0, pts90, pts90, false, payload);
+                } else {
+                    let adts = self.build_adts_frame(payload);
+                    self.write_pes(AUDIO_PID, 0xC0, pts90, pts90, false, &adts);
+                }
+            }
         }
     }
 
@@ -363,12 +381,18 @@ impl MpegTsMuxer {
         pmt[2] = (PMT_PID & 0xFF) as u8;
         pmt[3] = 0x10 | (self.pat_pmt_cc & 0x0F);
         pmt[4] = 0x00;
+        let audio_stream_type = match self.audio_codec {
+            AudioCodec::Ac3 => 0x81,
+            AudioCodec::Eac3 => 0x87,
+            AudioCodec::Mp3 => 0x03,
+            _ => 0x0F,
+        };
         let pmt_sec = [
             0x02, 0xB0, 0x17, 0x00, 0x01, 0xC1, 0x00, 0x00,
             0xE0 | ((VIDEO_PID >> 8) as u8), (VIDEO_PID & 0xFF) as u8,
             0xF0, 0x00,
             0x1B, 0xE0 | ((VIDEO_PID >> 8) as u8), (VIDEO_PID & 0xFF) as u8, 0xF0, 0x00,
-            0x0F, 0xE0 | ((AUDIO_PID >> 8) as u8), (AUDIO_PID & 0xFF) as u8, 0xF0, 0x00,
+            audio_stream_type, 0xE0 | ((AUDIO_PID >> 8) as u8), (AUDIO_PID & 0xFF) as u8, 0xF0, 0x00,
         ];
         pmt[5..5 + pmt_sec.len()].copy_from_slice(&pmt_sec);
         let crc2 = mpeg2_crc32(&pmt_sec);

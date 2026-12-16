@@ -112,6 +112,7 @@ return `<tr>
 <td style="display:flex; gap:4px; flex-wrap:wrap;">
 <button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${s.stream}.flv')"><i class="fa-regular fa-copy"></i> FLV</button>
 <button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${s.stream}/index.m3u8')"><i class="fa-regular fa-copy"></i> HLS</button>
+<button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${s.stream}/fmp4.m3u8')"><i class="fa-regular fa-copy"></i> fMP4</button>
 <button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${s.stream}/master_ll.m3u8')"><i class="fa-regular fa-copy"></i> LL-HLS</button>
 <button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${s.stream}/manifest.mpd')"><i class="fa-regular fa-copy"></i> DASH</button>
 <button class="btn sm" onclick="copyText(location.origin + '/${s.app}/${base}/master.m3u8')"><i class="fa-regular fa-copy"></i> ABR</button>

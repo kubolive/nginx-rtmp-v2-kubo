@@ -11,7 +11,7 @@ use crate::fmp4::{
 };
 use crate::normalizer::{NormalizedVideoFrame, SoftSegmentWindow};
 use bytes::Bytes;
-use rtmp_protocol::VideoCodec;
+use rtmp_protocol::{AudioCodec, VideoCodec};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -138,9 +138,13 @@ impl LlHlsMuxer {
         self.rebuild_init();
     }
 
-    /// Sets the AAC `AudioSpecificConfig` so init.mp4 carries an audio track.
+    /// Sets the audio sequence header (`AudioSpecificConfig`, `OpusHead`, `dac3`/`dec3`) so `init.mp4` carries an audio track.
     pub fn set_audio_sequence_header(&mut self, asc: &[u8]) {
-        if let Some(cfg) = AudioConfig::from_asc(asc) {
+        self.set_audio_sequence_header_with_codec(AudioCodec::Aac, asc);
+    }
+
+    pub fn set_audio_sequence_header_with_codec(&mut self, codec: AudioCodec, asc: &[u8]) {
+        if let Some(cfg) = AudioConfig::from_codec(codec, asc) {
             if self.audio_cfg.as_ref() != Some(&cfg) {
                 self.audio_cfg = Some(cfg);
                 self.rebuild_init();
@@ -440,6 +444,50 @@ impl LlHlsMuxer {
             "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg_{}.part{}.m4s\"\n",
             self.current_msn, self.current_part_idx
         ));
+
+        out
+    }
+
+    /// Renders a standard HLS v7 fMP4 playlist (`fmp4.m3u8`) without LL-HLS partial segments or blocking reload.
+    pub fn render_fmp4_playlist(&self, now_ms: u64, client_ip: &str) -> String {
+        let mut target_sec = ((self.config.target_segment_ms as f64) / 1000.0).ceil() as u64;
+        for seg in &self.segments {
+            let s = seg.duration_sec.ceil() as u64;
+            if s > target_sec {
+                target_sec = s;
+            }
+        }
+        let media_seq = self
+            .segments
+            .front()
+            .map(|s| s.msn)
+            .unwrap_or(self.current_msn);
+
+        let mut out = String::with_capacity(2048);
+        out.push_str("#EXTM3U\n");
+        out.push_str("#EXT-X-VERSION:7\n");
+        out.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target_sec.max(1)));
+        out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{media_seq}\n"));
+        out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n");
+        out.push_str("#EXT-X-MAP:URI=\"init.mp4\"\n");
+
+        let mut prev_key_id: Option<u64> = None;
+        for seg in &self.segments {
+            if self.drm.config.enabled {
+                if let Some(kid) = seg.key_id {
+                    if prev_key_id != Some(kid) {
+                        let uri = self.drm.build_key_uri_ms(kid, now_ms, client_ip);
+                        out.push_str(&format!(
+                            "#EXT-X-KEY:METHOD=AES-128,URI=\"{}\",IV=0x{:032x}\n",
+                            uri, kid
+                        ));
+                        prev_key_id = Some(kid);
+                    }
+                }
+            }
+            out.push_str(&format!("#EXTINF:{:.3},\n", seg.duration_sec));
+            out.push_str(&format!("seg_{}.m4s\n", seg.msn));
+        }
 
         out
     }

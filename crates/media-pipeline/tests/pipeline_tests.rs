@@ -494,3 +494,40 @@ fn test_parse_h264_avcc_real_dimensions() {
     ];
     assert_eq!(media_pipeline::parse_h264_avcc_dimensions(avcc_1080p), Some((1920, 1080)));
 }
+
+#[test]
+fn test_ac3_eac3_opus_fmp4_and_standard_fmp4_hls() {
+    use media_pipeline::{build_init_mp4_av, AudioConfig, LlHlsConfig, LlHlsMuxer};
+    use rtmp_protocol::{parse_audio_tag, AudioCodec};
+
+    // 1. E-RTMP AC-3 & E-AC-3 FourCC parsing
+    let ac3_tag = Bytes::from_static(&[0x91, b'a', b'c', b'-', b'3', 0x0B, 0x77, 0x00]);
+    let ac3_info = parse_audio_tag(100, ac3_tag).unwrap();
+    assert_eq!(ac3_info.codec, AudioCodec::Ac3);
+    assert_eq!(ac3_info.codec.hls_codec_string(), "ac-3");
+
+    let eac3_tag = Bytes::from_static(&[0x91, b'e', b'c', b'-', b'3', 0x0B, 0x77, 0x01]);
+    let eac3_info = parse_audio_tag(120, eac3_tag).unwrap();
+    assert_eq!(eac3_info.codec, AudioCodec::Eac3);
+    assert_eq!(eac3_info.codec.hls_codec_string(), "ec-3");
+
+    // 2. Opus, AC-3, and E-AC-3 init.mp4 box generation
+    let opus_cfg = AudioConfig::from_codec(AudioCodec::Opus, &[]).unwrap();
+    let opus_init = build_init_mp4_av(VideoCodec::H264, 1280, 720, &[0x01, 0x64, 0x00, 0x1f], None, Some(&opus_cfg));
+    assert!(opus_init.windows(4).any(|w| w == b"Opus"));
+    assert!(opus_init.windows(4).any(|w| w == b"dOps"));
+
+    let eac3_cfg = AudioConfig::from_codec(AudioCodec::Eac3, &[]).unwrap();
+    let eac3_init = build_init_mp4_av(VideoCodec::H264, 1920, 1080, &[0x01, 0x64, 0x00, 0x28], None, Some(&eac3_cfg));
+    assert!(eac3_init.windows(4).any(|w| w == b"ec-3"));
+    assert!(eac3_init.windows(4).any(|w| w == b"dec3"));
+
+    // 3. Standard HLS fMP4 playlist (fmp4.m3u8) without LL-HLS partial segments
+    let mut muxer = LlHlsMuxer::new("live", "dolby", LlHlsConfig::default());
+    muxer.set_audio_sequence_header_with_codec(AudioCodec::Eac3, &[]);
+    let fmp4_m3u8 = muxer.render_fmp4_playlist(1_734_100_000_000, "127.0.0.1");
+    assert!(fmp4_m3u8.contains("#EXT-X-VERSION:7"));
+    assert!(fmp4_m3u8.contains("#EXT-X-MAP:URI=\"init.mp4\""));
+    assert!(!fmp4_m3u8.contains("#EXT-X-PART"));
+    assert!(!fmp4_m3u8.contains("#EXT-X-PRELOAD-HINT"));
+}

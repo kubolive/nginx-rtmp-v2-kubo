@@ -499,20 +499,30 @@ impl MediaPipeline {
 
                 if a.is_sequence_header {
                     *ctx.raw_audio_seq.write().await = Some(raw_tag.clone());
-                    ctx.llhls.write().await.set_audio_sequence_header(&a.payload);
-                    ctx.mpegts
-                        .write()
-                        .await
-                        .set_audio_sequence_header(&a.payload);
-                } else {
                     ctx.llhls
                         .write()
                         .await
-                        .push_audio_frame(a.dts_ms as u64, &a.payload);
-                    ctx.mpegts
-                        .write()
-                        .await
-                        .push_audio_frame(a.dts_ms as u64, &a.payload);
+                        .set_audio_sequence_header_with_codec(a.codec, &a.payload);
+                    {
+                        let mut ts = ctx.mpegts.write().await;
+                        ts.set_audio_codec(a.codec);
+                        ts.set_audio_sequence_header(&a.payload);
+                    }
+                } else {
+                    {
+                        let mut ll = ctx.llhls.write().await;
+                        if ll.audio_cfg.is_none()
+                            && matches!(a.codec, AudioCodec::Ac3 | AudioCodec::Eac3 | AudioCodec::Opus)
+                        {
+                            ll.set_audio_sequence_header_with_codec(a.codec, &[]);
+                        }
+                        ll.push_audio_frame(a.dts_ms as u64, &a.payload);
+                    }
+                    {
+                        let mut ts = ctx.mpegts.write().await;
+                        ts.set_audio_codec(a.codec);
+                        ts.push_audio_frame(a.dts_ms as u64, &a.payload);
+                    }
                 }
 
                 let receivers = ctx.flv_tx.receiver_count() as u64;
