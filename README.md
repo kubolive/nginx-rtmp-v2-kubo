@@ -91,3 +91,5 @@ cargo test --workspace
 Copyright (C) 2026 **Kubo Network**
 
 This program is free software: you can redistribute it and/or modify it under the terms of the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+**Commercial License:** Need a commercial license without AGPL-3.0 copyleft obligations for proprietary / closed-source deployments? Please contact **Kubo Network** at [kubolivechannel@gmail.com](mailto:kubolivechannel@gmail.com).
