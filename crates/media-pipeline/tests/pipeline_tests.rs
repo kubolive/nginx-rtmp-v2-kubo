@@ -467,8 +467,18 @@ fn test_dvr_disabled_blocks_playlists_and_archive() {
     assert!(dvr.build_vod_playlist(1_734_100_000, 1_734_100_010).is_some());
 
     dvr.config.enabled = false;
+    // When disabled but data remains, allow VOD playback with #EXT-X-ENDLIST
+    let disabled_vod = dvr.build_vod_playlist(1_734_100_000, 1_734_100_010).unwrap();
+    assert!(disabled_vod.contains("#EXT-X-ENDLIST"));
+    let disabled_ts = dvr.build_timeshift_playlist(1_734_100_010_000, 10).unwrap();
+    assert!(disabled_ts.contains("#EXT-X-ENDLIST"));
+    assert!(dvr.read_archive_gop_fmp4(1).is_some());
+
+    // After purge_all(), timeline and disk are cleared -> blocked
+    dvr.purge_all();
+    assert!(dvr.is_empty());
     assert!(dvr.build_vod_playlist(1_734_100_000, 1_734_100_010).is_none());
-    assert!(dvr.build_timeshift_playlist(1_734_100_010_000, 5).is_none());
+    assert!(dvr.build_timeshift_playlist(1_734_100_010_000, 10).is_none());
     assert!(dvr.read_archive_gop_fmp4(1).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);

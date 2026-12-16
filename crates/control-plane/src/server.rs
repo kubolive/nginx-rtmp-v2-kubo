@@ -513,6 +513,16 @@ pub async fn handle_http_conn(
         return send_cors_response(&mut writer, &cors_hdr, "400 Bad Request", "text/plain", b"Invalid DVR JSON").await;
     }
 
+    if method == "POST" && path == "/api/v1/dvr/purge" {
+        let target = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("target").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "all".to_string());
+        state.pipeline.purge_dvr(&target).await;
+        let json = serde_json::to_vec(&serde_json::json!({ "ok": true, "purged": target })).unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
+    }
+
     if method == "GET" && path == "/api/v1/hls/config" {
         let cfg = state.pipeline.default_hls.read().await.clone();
         let json = serde_json::to_vec(&cfg).unwrap_or_default();
@@ -981,7 +991,7 @@ pub async fn handle_http_conn(
             }
             if let Some(ctx) = state.pipeline.streams.get(&format!("{app}/{stream_name}")) {
                 let dvr = ctx.dvr.read().await;
-                if !dvr.config.enabled {
+                if !dvr.config.enabled && dvr.is_empty() {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some((start, stop)) = parse_dvr_index_filename(file) {
@@ -1009,7 +1019,7 @@ pub async fn handle_http_conn(
             }
             if let Some(ctx) = state.pipeline.streams.get(&format!("{app}/{stream_name}")) {
                 let dvr = ctx.dvr.read().await;
-                if !dvr.config.enabled {
+                if !dvr.config.enabled && dvr.is_empty() {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some(window_sec) = parse_timeshift_filename(file) {
@@ -1055,7 +1065,7 @@ pub async fn handle_http_conn(
                     return send_response_ex(&mut writer, "200 OK", "video/mp4", &init, &hdrs).await;
                 }
                 let mut dvr = ctx.dvr.write().await;
-                if !dvr.config.enabled {
+                if !dvr.config.enabled && dvr.is_empty() {
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some(seq_s) = file.strip_prefix("gop_").and_then(|s| s.strip_suffix(".m4s")) {

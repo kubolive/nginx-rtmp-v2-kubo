@@ -754,3 +754,32 @@ return `<tr>
 }
 }
 }
+function openPurgeModal() {
+const sel = document.getElementById('purge-target');
+sel.innerHTML = '<option value="all">All Streams (Delete Everything)</option>';
+(latestStreams || []).forEach(s => {
+const key = `${s.app}/${s.stream}`;
+const opt = document.createElement('option');
+opt.value = key;
+opt.textContent = `${key} (${s.dvr_segments || 0} DVR segs)`;
+sel.appendChild(opt);
+});
+document.getElementById('purge-modal').classList.add('open');
+}
+function closePurgeModal() {
+document.getElementById('purge-modal').classList.remove('open');
+}
+async function confirmPurgeDvr() {
+const target = document.getElementById('purge-target').value || 'all';
+const r = await fetch('/api/v1/dvr/purge', {
+method: 'POST',
+headers: { 'Content-Type': 'application/json' },
+body: JSON.stringify({ target })
+});
+closePurgeModal();
+if (r.ok) {
+showToast(`Purged DVR files (${target})`);
+} else {
+showToast('Failed to purge DVR files');
+}
+}

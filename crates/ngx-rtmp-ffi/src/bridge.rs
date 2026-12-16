@@ -95,6 +95,15 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
             rt.spawn(async move {
                 crate::relay_runner::run_relay_supervisor(eng_relay).await;
             });
+            let pipe_gc = Arc::clone(&pipeline);
+            rt.spawn(async move {
+                let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(300));
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    pipe_gc.run_dvr_gc().await;
+                }
+            });
         }
     }
 

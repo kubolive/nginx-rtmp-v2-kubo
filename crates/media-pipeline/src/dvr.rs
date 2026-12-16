@@ -330,6 +330,50 @@ impl DvrEngine {
         self.timeline.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.timeline.is_empty()
+    }
+
+    /// Safely closes open handles, clears RAM timeline/cache, and deletes primary/backup/cache files for this stream.
+    pub fn purge_all(&mut self) {
+        self.current_mkv_file = None;
+        self.current_idx_file = None;
+        self.current_backup_mkv_file = None;
+        self.current_backup_idx_file = None;
+        self.current_hour_key = None;
+        self.current_mkv_path = None;
+        self.current_mkv_offset = 0;
+        self.last_gop_end_ms = None;
+
+        self.timeline.clear();
+        self.seq_index.clear();
+        self.ram_cache.clear();
+        self.ram_cache_order.clear();
+        self.ram_cache_bytes = 0;
+
+        let primary = self.base_stream_dir();
+        if primary.exists() {
+            let _ = std::fs::remove_dir_all(&primary);
+        }
+        if let Some(backup) = self.backup_stream_dir() {
+            if backup.exists() {
+                let _ = std::fs::remove_dir_all(&backup);
+            }
+        }
+        if let Some(c_dir) = &self.config.cache_dir {
+            let prefix = format!("{}_{}_gop_", self.app, self.stream);
+            if let Ok(rd) = std::fs::read_dir(c_dir) {
+                for ent in rd.flatten() {
+                    if let Some(name) = ent.file_name().to_str() {
+                        if name.starts_with(&prefix) && name.ends_with(".m4s") {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn time_bounds_sec(&self) -> Option<(u64, u64)> {
         let first = self.timeline.values().next()?;
         let last = self.timeline.values().next_back()?;
@@ -346,16 +390,16 @@ impl DvrEngine {
     }
 
     pub fn build_vod_playlist_at(&self, start_raw: u64, stop_raw: u64, now_ms: u64) -> Option<String> {
-        if !self.config.enabled {
+        if self.timeline.is_empty() {
             return None;
         }
         let start_ms = if start_raw < 10_000_000_000 { start_raw * 1000 } else { start_raw };
         let stop_ms = if stop_raw < 10_000_000_000 { stop_raw * 1000 } else { stop_raw };
-        if stop_ms < start_ms || self.timeline.is_empty() {
+        if stop_ms < start_ms {
             return None;
         }
 
-        let is_live_catchup = stop_ms > now_ms;
+        let is_live_catchup = self.config.enabled && stop_ms > now_ms;
 
         // Snap back to nearest IDR keyframe at or before start_ms
         let effective_start = self
@@ -425,7 +469,7 @@ impl DvrEngine {
         window_sec: u64,
         delta_skip: bool,
     ) -> Option<String> {
-        if !self.config.enabled || self.timeline.is_empty() {
+        if self.timeline.is_empty() {
             return None;
         }
         let anchor_ms = self.timeline.keys().next_back().copied().unwrap_or(now_ms);
@@ -434,7 +478,11 @@ impl DvrEngine {
         if matched.is_empty() {
             return None;
         }
-        Some(self.render_sliding_window_playlist(&matched, delta_skip))
+        let mut pl = self.render_sliding_window_playlist(&matched, delta_skip);
+        if !self.config.enabled {
+            pl.push_str("#EXT-X-ENDLIST\n");
+        }
+        Some(pl)
     }
 
     fn render_sliding_window_playlist(&self, window: &[&GopEntry], delta_skip: bool) -> String {
@@ -499,7 +547,7 @@ impl DvrEngine {
     /// Reads a GOP Cluster from `.mkv` via `.idx` offset (with RAM/Disk cache + backup_dir fallback)
     /// and packages it on-the-fly as fMP4 (`moof`+`mdat`).
     pub fn read_archive_gop_fmp4(&mut self, gop_seq: u64) -> Option<Bytes> {
-        if !self.config.enabled {
+        if self.timeline.is_empty() {
             return None;
         }
         if let Some(cached) = self.ram_cache.get(&gop_seq) {

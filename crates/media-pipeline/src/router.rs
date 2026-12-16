@@ -342,6 +342,61 @@ impl MediaPipeline {
         }
     }
 
+    pub async fn run_dvr_gc(&self) {
+        let now_ms = unix_now_ms();
+        for entry in self.streams.iter() {
+            let mut dvr = entry.value().dvr.write().await;
+            dvr.run_gc(now_ms);
+        }
+    }
+
+    pub async fn purge_dvr(&self, target: &str) {
+        let cfg = self.default_dvr.read().await.clone();
+        let primary_root = cfg.primary_dir.unwrap_or_else(|| self.data_dir.clone()).join("dvr");
+        let backup_root = cfg.backup_dir.map(|b| b.join("dvr"));
+
+        if target == "all" {
+            for entry in self.streams.iter() {
+                let mut dvr = entry.value().dvr.write().await;
+                dvr.purge_all();
+            }
+            if primary_root.exists() {
+                let _ = std::fs::remove_dir_all(&primary_root);
+            }
+            if let Some(br) = &backup_root {
+                if br.exists() {
+                    let _ = std::fs::remove_dir_all(br);
+                }
+            }
+            if let Some(c_dir) = &cfg.cache_dir {
+                if let Ok(rd) = std::fs::read_dir(c_dir) {
+                    for ent in rd.flatten() {
+                        if ent.path().extension().and_then(|e| e.to_str()) == Some("m4s") {
+                            let _ = std::fs::remove_file(ent.path());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(ctx) = self.streams.get(target) {
+            let mut dvr = ctx.dvr.write().await;
+            dvr.purge_all();
+        } else if let Some((app, stream)) = target.split_once('/') {
+            let p_dir = primary_root.join(app).join(stream);
+            if p_dir.exists() {
+                let _ = std::fs::remove_dir_all(&p_dir);
+            }
+            if let Some(br) = &backup_root {
+                let b_dir = br.join(app).join(stream);
+                if b_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&b_dir);
+                }
+            }
+        }
+    }
+
     pub async fn rotate_all_keys(&self) {
         for entry in self.streams.iter() {
             entry.value().llhls.write().await.drm.rotate_key_now();
