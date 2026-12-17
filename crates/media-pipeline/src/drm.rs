@@ -19,6 +19,33 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 type HmacSha256 = Hmac<Sha256>;
 
+/// High-bit flag marking deterministic DVR/Timeshift `key_id`s derived from `master_secret`.
+pub const DVR_KEY_ID_FLAG: u64 = 1u64 << 63;
+
+/// Loads the 32-byte CSPRNG `master_secret` from `data_dir/drm_master.key`, or generates and
+/// persists a fresh one with `0600` permissions (never user-supplied).
+pub fn load_or_create_master_secret(data_dir: &std::path::Path) -> [u8; 32] {
+    let path = data_dir.join("drm_master.key");
+    if let Ok(bytes) = std::fs::read(&path) {
+        if bytes.len() == 32 {
+            let mut secret = [0u8; 32];
+            secret.copy_from_slice(&bytes);
+            return secret;
+        }
+    }
+    let mut secret = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut secret);
+    let _ = std::fs::create_dir_all(data_dir);
+    if std::fs::write(&path, &secret).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    secret
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyStorageMode {
     RamOnly,
@@ -40,8 +67,16 @@ pub struct DrmConfig {
     pub max_retained_keys: usize,
     #[serde(default = "default_hmac_secret")]
     pub hmac_secret: Vec<u8>,
+    #[serde(skip, default = "default_master_secret")]
+    pub master_secret: [u8; 32],
     #[serde(skip)]
     pub key_dir: Option<PathBuf>,
+}
+
+fn default_master_secret() -> [u8; 32] {
+    let mut secret = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut secret);
+    secret
 }
 
 fn default_hmac_secret() -> Vec<u8> {
@@ -64,6 +99,7 @@ impl Default for DrmConfig {
             bind_client_ip: false,
             max_retained_keys: 32,
             hmac_secret: secret,
+            master_secret: default_master_secret(),
             key_dir: None,
         }
     }
@@ -230,10 +266,30 @@ impl DrmManager {
         iv
     }
 
+    /// Computes the deterministic DVR/Timeshift `key_id` for a segment's `start_epoch_ms`.
+    #[inline]
+    pub fn dvr_key_slot_for_epoch(&self, start_epoch_ms: u64) -> u64 {
+        let rotation_sec = (self.config.frags_per_key.max(1) as u64) * 4;
+        DVR_KEY_ID_FLAG | ((start_epoch_ms / 1000) / rotation_sec)
+    }
+
+    /// Deterministically derives the 16-byte AES-128 key for a DVR `key_id` using `master_secret`.
+    pub fn derive_dvr_key(&self, key_id: u64) -> [u8; 16] {
+        let slot = key_id & !DVR_KEY_ID_FLAG;
+        let mut mac = HmacSha256::new_from_slice(&self.config.master_secret)
+            .expect("HMAC accepts any key length");
+        let msg = format!("dvr-key:{}:{}:{}", self.app, self.stream, slot);
+        mac.update(msg.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+
     pub fn encrypt_segment(&self, key_id: u64, plaintext: &[u8]) -> Result<Bytes, &'static str> {
-        let key = self.keys.get(&key_id).ok_or("missing AES-128 key")?;
+        let key = self.get_key(key_id).ok_or("missing AES-128 key")?;
         let iv = Self::build_iv(key_id);
-        let cipher = Aes128CbcEnc::new(key.into(), &iv.into());
+        let cipher = Aes128CbcEnc::new((&key).into(), &iv.into());
         Ok(Bytes::from(cipher.encrypt_padded_vec_mut::<Pkcs7>(plaintext)))
     }
 
@@ -283,6 +339,9 @@ impl DrmManager {
     }
 
     pub fn get_key(&self, key_id: u64) -> Option<[u8; 16]> {
+        if (key_id & DVR_KEY_ID_FLAG) != 0 {
+            return Some(self.derive_dvr_key(key_id));
+        }
         if let Some(k) = self.keys.get(&key_id) {
             return Some(*k);
         }

@@ -1,5 +1,5 @@
 use crate::abr::{generate_master_playlist_with_file, infer_abr_group, AbrRendition};
-use crate::drm::{DrmConfig, KeyStorageMode};
+use crate::drm::{load_or_create_master_secret, DrmConfig, KeyStorageMode};
 use crate::dvr::{DvrConfig, DvrEngine};
 use crate::flv::{encode_flv_tag, flv_stream_header, GopCache};
 use crate::fmp4::{AudioSample, Fmp4Sample};
@@ -201,6 +201,7 @@ impl MediaPipeline {
             .and_then(|s| serde_json::from_str::<DrmConfig>(&s).ok())
             .unwrap_or_default();
         default_drm.key_dir = Some(data_dir.clone());
+        default_drm.master_secret = load_or_create_master_secret(&data_dir);
         let dvr_cfg_path = data_dir.join("dvr_config.json");
         let loaded_dvr = std::fs::read_to_string(&dvr_cfg_path)
             .ok()

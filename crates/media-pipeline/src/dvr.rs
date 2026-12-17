@@ -4,6 +4,7 @@
 //! - Serves DVR Catchup VOD (`index_{start}_{stop}.m3u8`), Timeshift Live (`index_{offset_sec}.m3u8`),
 //!   and on-the-fly fMP4 archive fragments (`/archive/{app}/{stream}/gop_{gop_seq}.m4s`).
 
+use crate::drm::DrmManager;
 use crate::fmp4::{build_media_fragment_av, AudioSample, Fmp4Sample};
 use crate::router::unix_now_ms;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -390,6 +391,16 @@ impl DvrEngine {
     }
 
     pub fn build_vod_playlist_at(&self, start_raw: u64, stop_raw: u64, now_ms: u64) -> Option<String> {
+        self.build_vod_playlist_with_drm(start_raw, stop_raw, now_ms, None)
+    }
+
+    pub fn build_vod_playlist_with_drm(
+        &self,
+        start_raw: u64,
+        stop_raw: u64,
+        now_ms: u64,
+        drm: Option<(&DrmManager, &str)>,
+    ) -> Option<String> {
         if self.timeline.is_empty() {
             return None;
         }
@@ -438,12 +449,24 @@ impl DvrEngine {
         out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
 
         let mut prev_end: Option<u64> = None;
+        let mut last_kid: Option<u64> = None;
         for g in matched {
             let gap = prev_end
                 .map(|pe| g.start_epoch_ms.saturating_sub(pe) > 500)
                 .unwrap_or(false);
             if g.discontinuity || gap {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
+                last_kid = None;
+            }
+            if let Some((mgr, client_ip)) = drm {
+                if mgr.config.enabled {
+                    let kid = mgr.dvr_key_slot_for_epoch(g.start_epoch_ms);
+                    if last_kid != Some(kid) {
+                        let uri = mgr.build_key_uri_ms(kid, now_ms, client_ip);
+                        out.push_str(&format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{uri}\",IV=0x{kid:032x}\n"));
+                        last_kid = Some(kid);
+                    }
+                }
             }
             out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
@@ -469,6 +492,16 @@ impl DvrEngine {
         window_sec: u64,
         delta_skip: bool,
     ) -> Option<String> {
+        self.build_live_dvr_playlist_with_drm(now_ms, window_sec, delta_skip, None)
+    }
+
+    pub fn build_live_dvr_playlist_with_drm(
+        &self,
+        now_ms: u64,
+        window_sec: u64,
+        delta_skip: bool,
+        drm: Option<(&DrmManager, &str)>,
+    ) -> Option<String> {
         if self.timeline.is_empty() {
             return None;
         }
@@ -478,14 +511,20 @@ impl DvrEngine {
         if matched.is_empty() {
             return None;
         }
-        let mut pl = self.render_sliding_window_playlist(&matched, delta_skip);
+        let mut pl = self.render_sliding_window_playlist(&matched, delta_skip, now_ms, drm);
         if !self.config.enabled {
             pl.push_str("#EXT-X-ENDLIST\n");
         }
         Some(pl)
     }
 
-    fn render_sliding_window_playlist(&self, window: &[&GopEntry], delta_skip: bool) -> String {
+    fn render_sliding_window_playlist(
+        &self,
+        window: &[&GopEntry],
+        delta_skip: bool,
+        now_ms: u64,
+        drm: Option<(&DrmManager, &str)>,
+    ) -> String {
         let max_dur = window
             .iter()
             .map(|g| ((g.duration_ms as f64) / 1000.0).ceil() as u64)
@@ -527,10 +566,22 @@ impl DvrEngine {
         }
         out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
 
+        let mut last_kid: Option<u64> = None;
         for g in &window[skip_count..] {
             if g.discontinuity {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
                 out.push_str(&format!("#EXT-X-MAP:URI=\"/archive/{}/{}/init.mp4\"\n", self.app, self.stream));
+                last_kid = None;
+            }
+            if let Some((mgr, client_ip)) = drm {
+                if mgr.config.enabled {
+                    let kid = mgr.dvr_key_slot_for_epoch(g.start_epoch_ms);
+                    if last_kid != Some(kid) {
+                        let uri = mgr.build_key_uri_ms(kid, now_ms, client_ip);
+                        out.push_str(&format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{uri}\",IV=0x{kid:032x}\n"));
+                        last_kid = Some(kid);
+                    }
+                }
             }
             out.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", format_iso8601_utc(g.start_epoch_ms)));
             out.push_str(&format!("#EXTINF:{:.3},\n", g.duration_ms as f64 / 1000.0));
@@ -542,6 +593,22 @@ impl DvrEngine {
     /// Unified Timeshift alias calling `build_live_dvr_playlist_opts`.
     pub fn build_timeshift_playlist(&self, now_ms: u64, window_sec: u64) -> Option<String> {
         self.build_live_dvr_playlist_opts(now_ms, window_sec, false)
+    }
+
+    /// Reads a GOP Cluster from `.mkv` via `.idx` offset and encrypts on-the-fly with deterministic DVR DRM if enabled.
+    pub fn read_archive_gop_fmp4_with_drm(&mut self, gop_seq: u64, drm: Option<&DrmManager>) -> Option<Bytes> {
+        let clear = self.read_archive_gop_fmp4(gop_seq)?;
+        if let Some(mgr) = drm {
+            if mgr.config.enabled {
+                if let Some(&start_ms) = self.seq_index.get(&gop_seq) {
+                    let kid = mgr.dvr_key_slot_for_epoch(start_ms);
+                    if let Ok(enc) = mgr.encrypt_segment(kid, &clear) {
+                        return Some(enc);
+                    }
+                }
+            }
+        }
+        Some(clear)
     }
 
     /// Reads a GOP Cluster from `.mkv` via `.idx` offset (with RAM/Disk cache + backup_dir fallback)

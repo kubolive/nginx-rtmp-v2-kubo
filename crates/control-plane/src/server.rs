@@ -5,7 +5,7 @@ use media_pipeline::dash::{
     build_clearkey_license_json_multi, parse_kid_hex, render_mpd, serve_dash_init_for_kid,
     serve_dash_segment, DashManifestParams,
 };
-use media_pipeline::drm::KeyStorageMode;
+use media_pipeline::drm::{DrmManager, KeyStorageMode, DVR_KEY_ID_FLAG};
 use media_pipeline::dvr::{
     parse_archive_segment_seq, parse_dvr_index_filename, parse_timeshift_filename, DvrConfig,
 };
@@ -467,7 +467,8 @@ pub async fn handle_http_conn(
 
     // 3b. AES-128 DRM Control APIs
     if method == "GET" && path == "/api/v1/drm" {
-        let cfg = state.pipeline.default_drm.read().await.clone();
+        let mut cfg = state.pipeline.default_drm.read().await.clone();
+        cfg.hmac_secret.clear();
         let json = serde_json::to_vec(&cfg).unwrap_or_default();
         return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
     }
@@ -661,14 +662,23 @@ pub async fn handle_http_conn(
             let (app, stream_name, file) = (segs[0], segs[1], segs[2]);
             if let Some(kid_str) = file.strip_suffix(".key") {
                 if let Ok(kid) = kid_str.parse::<u64>() {
+                    let token = qparams.get("token").map(|s| s.as_str());
+                    let exp = qparams.get("exp").and_then(|s| s.parse::<u64>().ok());
                     if let Some(ctx) = state.pipeline.streams.get(&format!("{app}/{stream_name}")) {
                         let muxer = ctx.llhls.read().await;
-                        let token = qparams.get("token").map(|s| s.as_str());
-                        let exp = qparams.get("exp").and_then(|s| s.parse::<u64>().ok());
                         if !muxer.drm.verify_key_request_ms(kid, token, exp, unix_now_ms(), &client_ip) {
                             return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"Invalid or expired key token").await;
                         }
                         if let Some(key_bytes) = muxer.drm.get_key(kid) {
+                            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/octet-stream", &key_bytes).await;
+                        }
+                    } else if (kid & DVR_KEY_ID_FLAG) != 0 {
+                        let cfg = state.pipeline.default_drm.read().await.clone();
+                        let mgr = DrmManager::new(app, stream_name, cfg);
+                        if !mgr.verify_key_request_ms(kid, token, exp, unix_now_ms(), &client_ip) {
+                            return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"Invalid or expired key token").await;
+                        }
+                        if let Some(key_bytes) = mgr.get_key(kid) {
                             return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/octet-stream", &key_bytes).await;
                         }
                     }
@@ -867,7 +877,8 @@ pub async fn handle_http_conn(
                     if let Some(dvr_sec) = qparams.get("dvr").and_then(|s| s.parse::<u64>().ok()) {
                         let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
                         let dvr = ctx.dvr.read().await;
-                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), dvr_sec, skip) {
+                        let ll = ctx.llhls.read().await;
+                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist_with_drm(unix_now_ms(), dvr_sec, skip, Some((&ll.drm, client_ip.as_str()))) {
                             if let Some((t, e)) = qs_tok {
                                 m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                             }
@@ -888,7 +899,8 @@ pub async fn handle_http_conn(
                     if let Some(dvr_sec) = qparams.get("dvr").and_then(|s| s.parse::<u64>().ok()) {
                         let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
                         let dvr = ctx.dvr.read().await;
-                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), dvr_sec, skip) {
+                        let ll = ctx.llhls.read().await;
+                        if let Some(mut m3u8) = dvr.build_live_dvr_playlist_with_drm(unix_now_ms(), dvr_sec, skip, Some((&ll.drm, client_ip.as_str()))) {
                             if let Some((t, e)) = qs_tok {
                                 m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                             }
@@ -907,7 +919,8 @@ pub async fn handle_http_conn(
                     ctx.touch_hls_viewer(&client_ip);
                     let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
                     let dvr = ctx.dvr.read().await;
-                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), window_sec, skip) {
+                    let ll = ctx.llhls.read().await;
+                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_with_drm(unix_now_ms(), window_sec, skip, Some((&ll.drm, client_ip.as_str()))) {
                         if let Some((t, e)) = qs_tok {
                             m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                         }
@@ -919,8 +932,9 @@ pub async fn handle_http_conn(
                     if let Some((s_str, d_str)) = rest.split_once('-') {
                         if let (Ok(utc_start), Ok(dur)) = (s_str.parse::<u64>(), d_str.parse::<u64>()) {
                             let dvr = ctx.dvr.read().await;
+                            let ll = ctx.llhls.read().await;
                             let stop = utc_start.saturating_add(dur);
-                            if let Some(mut vod) = dvr.build_vod_playlist_at(utc_start, stop, unix_now_ms()) {
+                            if let Some(mut vod) = dvr.build_vod_playlist_with_drm(utc_start, stop, unix_now_ms(), Some((&ll.drm, client_ip.as_str()))) {
                                 if let Some((t, e)) = qs_tok {
                                     vod = rewrite_m3u8_with_token(&vod, t, e);
                                 }
@@ -997,7 +1011,8 @@ pub async fn handle_http_conn(
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some((start, stop)) = parse_dvr_index_filename(file) {
-                    if let Some(mut vod) = dvr.build_vod_playlist_at(start, stop, unix_now_ms()) {
+                    let ll = ctx.llhls.read().await;
+                    if let Some(mut vod) = dvr.build_vod_playlist_with_drm(start, stop, unix_now_ms(), Some((&ll.drm, client_ip.as_str()))) {
                         if let (Some(t), Some(e)) = (tok, exp) {
                             vod = rewrite_m3u8_with_token(&vod, t, e);
                         }
@@ -1026,7 +1041,8 @@ pub async fn handle_http_conn(
                 }
                 if let Some(window_sec) = parse_timeshift_filename(file) {
                     let skip = qparams.get("_HLS_skip").map(|s| s == "YES" || s == "v2").unwrap_or(false);
-                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_opts(unix_now_ms(), window_sec, skip) {
+                    let ll = ctx.llhls.read().await;
+                    if let Some(mut m3u8) = dvr.build_live_dvr_playlist_with_drm(unix_now_ms(), window_sec, skip, Some((&ll.drm, client_ip.as_str()))) {
                         if let (Some(t), Some(e)) = (tok, exp) {
                             m3u8 = rewrite_m3u8_with_token(&m3u8, t, e);
                         }
@@ -1071,7 +1087,8 @@ pub async fn handle_http_conn(
                     return send_cors_response(&mut writer, &cors_hdr, "403 Forbidden", "text/plain", b"DVR is disabled").await;
                 }
                 if let Some(gop_seq) = parse_archive_segment_seq(file) {
-                    if let Some(bytes) = dvr.read_archive_gop_fmp4(gop_seq) {
+                    let ll = ctx.llhls.read().await;
+                    if let Some(bytes) = dvr.read_archive_gop_fmp4_with_drm(gop_seq, Some(&ll.drm)) {
                         let hdrs = format!("{cors_hdr}Cache-Control: public, max-age=31536000, immutable\r\n");
                         return send_response_ex(&mut writer, "200 OK", "video/iso.segment", &bytes, &hdrs).await;
                     }

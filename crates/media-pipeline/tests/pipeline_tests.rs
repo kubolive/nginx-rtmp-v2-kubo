@@ -584,3 +584,56 @@ fn test_timeshift_rfc8216bis_discontinuity_and_delta_skip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_dvr_deterministic_master_secret_and_encryption() {
+    use media_pipeline::drm::{load_or_create_master_secret, DrmConfig, DrmManager, DVR_KEY_ID_FLAG};
+
+    let dir = std::env::temp_dir().join("ngx_rtmp_rs_dvr_drm_test");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let secret1 = load_or_create_master_secret(&dir);
+    let secret2 = load_or_create_master_secret(&dir);
+    assert_eq!(secret1, secret2, "master_secret must persist identically across reloads");
+
+    let mut cfg = DrmConfig::default();
+    cfg.enabled = true;
+    cfg.frags_per_key = 5;
+    cfg.sign_key_uri = true;
+    cfg.key_ttl_ms = 60_000;
+    cfg.master_secret = secret1;
+
+    let mgr = DrmManager::new("live", "drm_cam", cfg.clone());
+    let mut dvr = DvrEngine::new("live", "drm_cam", dir.clone());
+    let sample = vec![Fmp4Sample {
+        duration_ms: 2000,
+        is_keyframe: true,
+        is_bframe: false,
+        cts_offset: 0,
+        data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 0x88]),
+    }];
+    let epoch_ms = 1_765_864_800_000u64;
+    dvr.write_gop(epoch_ms, 2000, &sample);
+
+    let now_ms = epoch_ms + 3_600_000; // 1 hour later
+    let pl = dvr
+        .build_live_dvr_playlist_with_drm(now_ms, 60, false, Some((&mgr, "127.0.0.1")))
+        .unwrap();
+    assert!(pl.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"/keys/live/drm_cam/"));
+    assert!(pl.contains("?token="));
+    assert!(pl.contains("&exp="));
+
+    let kid = mgr.dvr_key_slot_for_epoch(epoch_ms);
+    assert_ne!(kid & DVR_KEY_ID_FLAG, 0);
+
+    // Simulate cold restart with a fresh DrmManager using the persisted master_secret
+    let mgr_reloaded = DrmManager::new("live", "drm_cam", cfg);
+    let key = mgr_reloaded.get_key(kid).expect("reloaded manager must derive DVR key");
+    let clear = dvr.read_archive_gop_fmp4(1).unwrap();
+    let enc = dvr.read_archive_gop_fmp4_with_drm(1, Some(&mgr_reloaded)).unwrap();
+    assert_ne!(clear, enc);
+    let dec = DrmManager::decrypt_segment(&key, kid, &enc).unwrap();
+    assert_eq!(dec.as_slice(), clear.as_ref());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
