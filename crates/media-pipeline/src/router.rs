@@ -78,6 +78,7 @@ pub struct StreamContext {
     pub hls_clients: DashMap<String, u64>,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
+    pub last_frame_ms: AtomicU64,
     pub started_at_epoch: u64,
 }
 
@@ -140,6 +141,7 @@ impl StreamContext {
             hls_clients: DashMap::new(),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            last_frame_ms: AtomicU64::new(unix_now_ms()),
             started_at_epoch: now,
         }
     }
@@ -345,8 +347,31 @@ impl MediaPipeline {
     pub async fn run_dvr_gc(&self) {
         let now_ms = unix_now_ms();
         for entry in self.streams.iter() {
-            let mut dvr = entry.value().dvr.write().await;
-            dvr.run_gc(now_ms);
+            let ctx = entry.value();
+            {
+                let mut dvr = ctx.dvr.write().await;
+                dvr.run_gc(now_ms);
+            }
+            // Trim live frame/sample buffers if channel has been idle/offline > 5 minutes
+            if now_ms.saturating_sub(ctx.last_frame_ms.load(Ordering::Relaxed)) > 300_000 {
+                let mut gop = ctx.gop_cache.write().await;
+                if !gop.frames.is_empty() {
+                    gop.frames.clear();
+                    gop.frames.shrink_to_fit();
+                }
+                drop(gop);
+                let mut vs = ctx.gop_samples.write().await;
+                if !vs.is_empty() {
+                    vs.clear();
+                    vs.shrink_to_fit();
+                }
+                drop(vs);
+                let mut aus = ctx.gop_audio_samples.write().await;
+                if !aus.is_empty() {
+                    aus.clear();
+                    aus.shrink_to_fit();
+                }
+            }
         }
     }
 
@@ -462,6 +487,7 @@ impl MediaPipeline {
         self.total_bytes_in.fetch_add(len, Ordering::Relaxed);
 
         let now_ms_rate = unix_now_ms();
+        ctx.last_frame_ms.store(now_ms_rate, Ordering::Relaxed);
         let rb = ctx.rate_window_bytes.fetch_add(len, Ordering::Relaxed) + len;
         let rs = ctx.rate_window_start_ms.load(Ordering::Relaxed);
         let dt_rate = now_ms_rate.saturating_sub(rs);

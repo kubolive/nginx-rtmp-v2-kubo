@@ -102,6 +102,10 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
                 loop {
                     ticker.tick().await;
                     pipe_gc.run_dvr_gc().await;
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
                 }
             });
         }

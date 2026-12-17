@@ -5,6 +5,7 @@
 //!   and on-the-fly fMP4 archive fragments (`/archive/{app}/{stream}/gop_{gop_seq}.m4s`).
 
 use crate::fmp4::{build_media_fragment_av, AudioSample, Fmp4Sample};
+use crate::router::unix_now_ms;
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -73,6 +74,7 @@ pub struct DvrEngine {
     ram_cache: std::collections::HashMap<u64, Bytes>,
     ram_cache_order: std::collections::VecDeque<u64>,
     ram_cache_bytes: usize,
+    last_ram_cache_access_ms: u64,
 }
 
 impl DvrEngine {
@@ -97,6 +99,7 @@ impl DvrEngine {
             ram_cache: std::collections::HashMap::new(),
             ram_cache_order: std::collections::VecDeque::new(),
             ram_cache_bytes: 0,
+            last_ram_cache_access_ms: 0,
         }
     }
 
@@ -547,8 +550,9 @@ impl DvrEngine {
         if self.timeline.is_empty() {
             return None;
         }
-        if let Some(cached) = self.ram_cache.get(&gop_seq) {
-            return Some(cached.clone());
+        if let Some(cached) = self.ram_cache.get(&gop_seq).cloned() {
+            self.last_ram_cache_access_ms = unix_now_ms();
+            return Some(cached);
         }
         if let Some(c_dir) = &self.config.cache_dir {
             let c_path = c_dir.join(format!("{}_{}_gop_{}.m4s", self.app, self.stream, gop_seq));
@@ -600,11 +604,20 @@ impl DvrEngine {
         Some(frag)
     }
 
+    pub fn clear_ram_cache(&mut self) {
+        self.ram_cache.clear();
+        self.ram_cache.shrink_to_fit();
+        self.ram_cache_order.clear();
+        self.ram_cache_order.shrink_to_fit();
+        self.ram_cache_bytes = 0;
+    }
+
     fn insert_ram_cache(&mut self, gop_seq: u64, data: Bytes) {
         let max_bytes = self.config.cache_max_mb * 1024 * 1024;
         if max_bytes == 0 {
             return;
         }
+        self.last_ram_cache_access_ms = unix_now_ms();
         self.ram_cache_bytes += data.len();
         self.ram_cache.insert(gop_seq, data);
         self.ram_cache_order.push_back(gop_seq);
@@ -625,6 +638,14 @@ impl DvrEngine {
         let retention_ms = self.config.retention_hours * 3600 * 1000;
         let cutoff_ms = now_ms.saturating_sub(retention_ms);
         let mut removed = 0usize;
+
+        // 0. Evict idle RAM segment cache if untouched for > 5 minutes
+        if !self.ram_cache.is_empty()
+            && (self.last_ram_cache_access_ms == 0
+                || now_ms.saturating_sub(self.last_ram_cache_access_ms) > 300_000)
+        {
+            self.clear_ram_cache();
+        }
 
         // 1. Prune expired entries from RAM timeline
         let expired_keys: Vec<u64> = self
