@@ -678,3 +678,117 @@ async fn test_app_blocks_overrides_and_strict_allowlist() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_memory_leak_regressions_dts_reset_and_unbounded_buffers() {
+    use media_pipeline::router::MediaPipeline;
+    use rtmp_protocol::{
+        AudioCodec, AudioFrameInfo, ErtmpPacketType, FrameType, MediaFrame, RawRtmpMessage,
+        RtmpHeader, StreamKey, VideoCodec, VideoFrameInfo,
+    };
+
+    let dir = std::env::temp_dir().join("ngx_rtmp_rs_memleak_reg_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let pipe = MediaPipeline::new(Some(dir.clone()));
+    let key = StreamKey::new("live", "leak_cam");
+
+    // Session 1 publishes at t = 3,600,000 ms (1 hour uptime)
+    let ctx = pipe.on_publish_start(&key, 1);
+    let mk_raw = |ts: u32, mtype: u8| RawRtmpMessage {
+        header: RtmpHeader {
+            csid: 6,
+            timestamp: ts,
+            message_len: 16,
+            message_type: mtype,
+            message_stream_id: 1,
+        },
+        payload: Bytes::from_static(&[0x17, 0x01, 0, 0, 0, 0, 0, 0, 2, 0x65, 0x88]),
+    };
+
+    pipe.ingest_media(
+        &key,
+        MediaFrame::Video(VideoFrameInfo {
+            codec: VideoCodec::H264,
+            is_enhanced: false,
+            frame_type: FrameType::KeyFrame,
+            packet_type: ErtmpPacketType::CodedFrames,
+            dts_ms: 3_600_000,
+            cts_ms: 0,
+            payload: Bytes::from_static(&[0, 0, 0, 2, 0x65, 0x88]),
+        }),
+        mk_raw(3_600_000, 9),
+    )
+    .await;
+
+    // Session 2 reconnects (Kick & Replace) and resets encoder DTS back to 0..10_000 ms
+    let _ = pipe.on_publish_start(&key, 2);
+    assert!(pipe.is_session_kicked(1));
+
+    for i in 0..12u32 {
+        let ts = i * 1000;
+        let is_kf = i % 2 == 0;
+        pipe.ingest_media(
+            &key,
+            MediaFrame::Video(VideoFrameInfo {
+                codec: VideoCodec::H264,
+                is_enhanced: false,
+                frame_type: if is_kf { FrameType::KeyFrame } else { FrameType::InterFrame },
+                packet_type: ErtmpPacketType::CodedFrames,
+                dts_ms: ts,
+                cts_ms: 0,
+                payload: Bytes::from_static(&[0, 0, 0, 2, 0x65, 0x88]),
+            }),
+            mk_raw(ts, 9),
+        )
+        .await;
+    }
+
+    // Must have cut segments after reconnect instead of freezing DTS at 3,600,000 and buffering infinitely
+    let seg_count = ctx.llhls.read().await.segments_snapshot().len();
+    assert!(seg_count >= 2, "expected segments to cut after DTS reset, got {seg_count}");
+
+    // Even with DVR enabled (default), audio-only flood must stay capped at <= 1500 samples
+    for i in 0..2000u32 {
+        pipe.ingest_media(
+            &key,
+            MediaFrame::Audio(AudioFrameInfo {
+                codec: AudioCodec::Opus,
+                is_enhanced: false,
+                is_sequence_header: false,
+                dts_ms: 20_000 + i * 20,
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+            }),
+            mk_raw(20_000 + i * 20, 8),
+        )
+        .await;
+    }
+    assert!(ctx.gop_audio_samples.read().await.len() <= 1500);
+
+    // Turning DVR off must immediately free gop_samples & gop_audio_samples and keep them empty
+    let mut off_cfg = media_pipeline::dvr::DvrConfig::default();
+    off_cfg.enabled = false;
+    pipe.update_dvr_config(off_cfg).await;
+    for i in 0..200u32 {
+        pipe.ingest_media(
+            &key,
+            MediaFrame::Audio(AudioFrameInfo {
+                codec: AudioCodec::Opus,
+                is_enhanced: false,
+                is_sequence_header: false,
+                dts_ms: 70_000 + i * 20,
+                payload: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+            }),
+            mk_raw(70_000 + i * 20, 8),
+        )
+        .await;
+    }
+    assert!(ctx.gop_samples.read().await.is_empty(), "gop_samples leaked while DVR disabled");
+    assert!(ctx.gop_audio_samples.read().await.is_empty(), "gop_audio_samples leaked while DVR disabled");
+
+    // Stopping publisher must clean up streams and abr_groups
+    pipe.on_publish_stop(&key, 2);
+    assert!(pipe.streams.is_empty());
+    assert!(pipe.abr_groups.is_empty(), "abr_groups leaked after publish stop");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

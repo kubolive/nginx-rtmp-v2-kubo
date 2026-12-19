@@ -175,6 +175,12 @@ impl LlHlsMuxer {
             payload
         };
         let sample = AudioSample { dts_ms, data: Bytes::copy_from_slice(raw) };
+        if self.part_audio.len() >= 256 {
+            self.part_audio.drain(..64);
+        }
+        if self.seg_audio.len() >= 1024 {
+            self.seg_audio.drain(..256);
+        }
         self.part_audio.push(sample.clone());
         self.seg_audio.push(sample);
     }
@@ -305,6 +311,19 @@ impl LlHlsMuxer {
         self.seg_lookup.insert(self.current_msn, (full_data, key_id));
         self.dash_kid_lookup.insert(self.current_msn, dash_kid);
         self.segments.push_back(seg.clone());
+
+        // RFC 8216bis 6.2.6: only retain partial segments for the latest 3 full segments
+        if self.segments.len() > 3 {
+            let cutoff_idx = self.segments.len() - 3;
+            for old_seg in self.segments.iter_mut().take(cutoff_idx) {
+                if !old_seg.parts.is_empty() {
+                    for p in old_seg.parts.drain(..) {
+                        self.part_lookup.remove(&(old_seg.msn, p.part_index));
+                    }
+                    old_seg.parts.shrink_to_fit();
+                }
+            }
+        }
 
         while self.segments.len() > self.config.window_size {
             if let Some(evicted) = self.segments.pop_front() {

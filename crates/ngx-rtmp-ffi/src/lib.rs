@@ -1,5 +1,9 @@
 //! NGINX Dynamic Module (`libngx_rtmp_rs.so`) C-FFI entrypoint.
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod bridge;
 pub mod ngx_sys;
 pub mod relay_runner;

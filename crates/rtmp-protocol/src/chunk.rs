@@ -239,22 +239,38 @@ impl ChunkDecoder {
             return Ok(None);
         }
 
-        let chunk_slice = buf[pos..pos + to_read].to_vec();
-        let _ = self.in_buf.split_to(pos + to_read);
+        if self.streams.len() >= 64 && !self.streams.contains_key(&csid) {
+            if let Some(&idle_csid) = self
+                .streams
+                .iter()
+                .find(|(_, s)| s.payload.is_empty())
+                .map(|(k, _)| k)
+            {
+                self.streams.remove(&idle_csid);
+            }
+        }
 
         let entry = self.streams.entry(csid).or_insert_with(|| InStreamState {
             header,
             timestamp_delta,
             has_extended_ts,
-            payload: BytesMut::with_capacity(header.message_len as usize),
+            payload: BytesMut::with_capacity((header.message_len as usize).min(256 * 1024)),
         });
         entry.header = header;
         entry.timestamp_delta = timestamp_delta;
         entry.has_extended_ts = has_extended_ts;
-        entry.payload.extend_from_slice(&chunk_slice);
+        entry.payload.extend_from_slice(&self.in_buf[pos..pos + to_read]);
+        let _ = self.in_buf.split_to(pos + to_read);
+        if self.in_buf.is_empty() && self.in_buf.capacity() > 256 * 1024 {
+            self.in_buf = BytesMut::with_capacity(64 * 1024);
+        }
 
         if entry.payload.len() >= header.message_len as usize {
-            let payload = entry.payload.split().freeze();
+            let payload = Bytes::copy_from_slice(&entry.payload);
+            entry.payload.clear();
+            if entry.payload.capacity() > 512 * 1024 {
+                entry.payload = BytesMut::with_capacity(64 * 1024);
+            }
             return Ok(Some(RawRtmpMessage { header, payload }));
         }
 

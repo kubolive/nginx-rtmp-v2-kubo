@@ -206,7 +206,8 @@ async fn handle_rtmp_connection(
                 }
                 SessionAction::PublishStarted { session_id, key } => {
                     if !engine.pipeline.is_publish_allowed(&key, &peer_ip) {
-                        break;
+                        engine.pipeline.kicked_sessions.remove(&session_id);
+                        return Ok(());
                     }
                     engine.pipeline.on_publish_start(&key, session_id);
                 }
@@ -228,6 +229,7 @@ async fn handle_rtmp_connection(
         }
     }
 
+    engine.pipeline.kicked_sessions.remove(&session_id);
     if let Some(key) = &session.stream_key {
         engine.pipeline.on_publish_stop(key, session_id);
     }

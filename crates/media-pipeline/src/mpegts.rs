@@ -183,6 +183,10 @@ impl MpegTsMuxer {
         if self.seg_start_ms.is_none() || payload.is_empty() {
             return;
         }
+        if self.buf.len() >= 8 * 1024 * 1024 {
+            self.buf.clear();
+            self.write_pat_pmt();
+        }
         let pts90 = dts_ms * 90;
         match self.audio_codec {
             AudioCodec::Ac3 | AudioCodec::Eac3 => {
@@ -256,7 +260,11 @@ impl MpegTsMuxer {
     fn finalize_segment(&mut self, now_ms: u64, drm: &mut DrmManager) -> TsSegment {
         let start = self.seg_start_ms.unwrap_or(now_ms);
         let dur_sec = now_ms.saturating_sub(start).max(200) as f64 / 1000.0;
-        let raw_ts = self.buf.split().freeze();
+        let raw_ts = Bytes::copy_from_slice(&self.buf);
+        self.buf.clear();
+        if self.buf.capacity() > 4 * 1024 * 1024 {
+            self.buf = BytesMut::with_capacity(512 * 1024);
+        }
 
         let key_id = drm.prepare_segment_key(self.current_msn);
         let final_ts = if let Some(kid) = key_id {

@@ -1194,7 +1194,8 @@ async fn build_overview(state: &ControlPlaneState) -> StatsOverview {
     } else {
         0
     };
-    let ram_bytes: u64 = streams.iter().map(|s| (s.dvr_segments as u64) * 512 * 1024 + 4 * 1024 * 1024).sum();
+    let ram_bytes: u64 = read_process_rss_bytes()
+        .unwrap_or_else(|| (streams.len() as u64) * 32 * 1024 * 1024 + 8 * 1024 * 1024);
 
     StatsOverview {
         ingress_bps,
@@ -1206,6 +1207,21 @@ async fn build_overview(state: &ControlPlaneState) -> StatsOverview {
         uptime_sec,
         master_pid: state.read_master_pid(),
         streams,
+    }
+}
+
+fn read_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let ps = if page_size > 0 { page_size as u64 } else { 4096 };
+        Some(rss_pages.saturating_mul(ps))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 

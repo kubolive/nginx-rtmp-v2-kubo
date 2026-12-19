@@ -313,12 +313,26 @@ impl MediaPipeline {
     }
 
     pub fn on_publish_stop(&self, key: &StreamKey, session_id: u64) {
+        self.kicked_sessions.remove(&session_id);
         self.publisher_registry.unregister_if_match(key, session_id);
         let full = key.full_path();
+        let mut removed = false;
         if let Some(ctx) = self.streams.get(&full) {
             if ctx.publisher_session_id.load(Ordering::Relaxed) == session_id {
                 drop(ctx);
                 self.streams.remove(&full);
+                removed = true;
+            }
+        }
+        if removed {
+            let group = format!("{}/{}", key.app, infer_abr_group(&key.name));
+            let mut empty_group = false;
+            if let Some(mut entry) = self.abr_groups.get_mut(&group) {
+                entry.retain(|r| r.stream_name != key.name);
+                empty_group = entry.is_empty();
+            }
+            if empty_group {
+                self.abr_groups.remove(&group);
             }
         }
     }
@@ -429,9 +443,21 @@ impl MediaPipeline {
         }
         let now_ms = unix_now_ms();
         for entry in self.streams.iter() {
-            let mut dvr = entry.value().dvr.write().await;
+            let ctx = entry.value();
+            let mut dvr = ctx.dvr.write().await;
             dvr.config = new_cfg.clone();
             dvr.run_gc(now_ms);
+            if !new_cfg.enabled {
+                dvr.clear_ram_cache();
+                drop(dvr);
+                let mut vs = ctx.gop_samples.write().await;
+                vs.clear();
+                vs.shrink_to_fit();
+                drop(vs);
+                let mut aus = ctx.gop_audio_samples.write().await;
+                aus.clear();
+                aus.shrink_to_fit();
+            }
         }
     }
 
@@ -464,6 +490,9 @@ impl MediaPipeline {
                 }
             }
         }
+        // Prune stale kicked_sessions entries whose stream is gone
+        self.kicked_sessions
+            .retain(|_, full| self.streams.contains_key(full));
     }
 
     pub async fn purge_dvr(&self, target: &str) {
@@ -667,53 +696,64 @@ impl MediaPipeline {
                         ts.push_video_frame(&norm, &mut llhls.drm);
                     }
 
-                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (strictly anchored to encoder DTS)
-                    if ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed) == 0 {
-                        ctx.dvr_anchor_wall_ms.store(now_ms, Ordering::Relaxed);
-                        ctx.dvr_anchor_dts_ms.store(norm.dts_ms, Ordering::Relaxed);
-                    }
-                    let mut gop_buf = ctx.gop_samples.write().await;
-                    let cur_pts = ctx.gop_start_pts_ms.load(Ordering::Relaxed);
-                    let pts_reset = norm.dts_ms < cur_pts;
-                    let pts_elapsed = norm.dts_ms.saturating_sub(cur_pts);
-                    if norm.is_keyframe && !gop_buf.is_empty() && (pts_elapsed >= 500 || pts_reset) {
-                        let start_pts = ctx.gop_start_pts_ms.swap(norm.dts_ms, Ordering::Relaxed);
-                        let anchor_wall = ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed);
-                        let anchor_dts = ctx.dvr_anchor_dts_ms.load(Ordering::Relaxed);
-                        let gop_epoch_ms = anchor_wall + start_pts.saturating_sub(anchor_dts);
-                        let finished_gop = std::mem::take(&mut *gop_buf);
-                        let finished_audio = std::mem::take(&mut *ctx.gop_audio_samples.write().await);
-                        let dur_ms = if pts_reset || pts_elapsed > 60_000 {
-                            (finished_gop.len() as u32 * 33).max(500)
-                        } else {
-                            pts_elapsed as u32
-                        };
-                        let disc = ctx.dvr_pending_disc.swap(false, Ordering::Relaxed);
-                        ctx.dvr.write().await.write_gop_av_ex(
-                            gop_epoch_ms,
-                            dur_ms,
-                            &finished_gop,
-                            &finished_audio,
-                            Some(disc),
-                        );
-                        if pts_reset || pts_elapsed > 15_000 {
-                            // Re-anchor wallclock on PTS reset / reconnect and flag next GOP as discontinuity
+                    // 3. Feed Hourly MKV/IDX DVR on IDR keyframe boundary (only when DVR recording is enabled)
+                    let dvr_enabled = ctx.dvr.read().await.config.enabled;
+                    if dvr_enabled {
+                        if ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed) == 0 {
                             ctx.dvr_anchor_wall_ms.store(now_ms, Ordering::Relaxed);
                             ctx.dvr_anchor_dts_ms.store(norm.dts_ms, Ordering::Relaxed);
-                            ctx.dvr_pending_disc.store(true, Ordering::Relaxed);
+                        }
+                        let mut gop_buf = ctx.gop_samples.write().await;
+                        let cur_pts = ctx.gop_start_pts_ms.load(Ordering::Relaxed);
+                        let pts_reset = norm.dts_ms < cur_pts;
+                        let pts_elapsed = norm.dts_ms.saturating_sub(cur_pts);
+                        let force_cut = gop_buf.len() >= 900 || pts_elapsed >= 15_000;
+                        if !gop_buf.is_empty()
+                            && ((norm.is_keyframe && (pts_elapsed >= 500 || pts_reset)) || force_cut)
+                        {
+                            let start_pts = ctx.gop_start_pts_ms.swap(norm.dts_ms, Ordering::Relaxed);
+                            let anchor_wall = ctx.dvr_anchor_wall_ms.load(Ordering::Relaxed);
+                            let anchor_dts = ctx.dvr_anchor_dts_ms.load(Ordering::Relaxed);
+                            let gop_epoch_ms = anchor_wall + start_pts.saturating_sub(anchor_dts);
+                            let finished_gop = std::mem::take(&mut *gop_buf);
+                            let finished_audio = std::mem::take(&mut *ctx.gop_audio_samples.write().await);
+                            let dur_ms = if pts_reset || pts_elapsed > 60_000 {
+                                (finished_gop.len() as u32 * 33).max(500)
+                            } else {
+                                pts_elapsed as u32
+                            };
+                            let disc = ctx.dvr_pending_disc.swap(false, Ordering::Relaxed);
+                            ctx.dvr.write().await.write_gop_av_ex(
+                                gop_epoch_ms,
+                                dur_ms,
+                                &finished_gop,
+                                &finished_audio,
+                                Some(disc),
+                            );
+                            if pts_reset || pts_elapsed > 15_000 {
+                                ctx.dvr_anchor_wall_ms.store(now_ms, Ordering::Relaxed);
+                                ctx.dvr_anchor_dts_ms.store(norm.dts_ms, Ordering::Relaxed);
+                                ctx.dvr_pending_disc.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if gop_buf.is_empty() {
+                            ctx.gop_start_epoch_ms.store(now_ms, Ordering::Relaxed);
+                            ctx.gop_start_pts_ms.store(norm.dts_ms, Ordering::Relaxed);
+                        }
+                        gop_buf.push(Fmp4Sample {
+                            duration_ms: 33,
+                            is_keyframe: norm.is_keyframe,
+                            is_bframe: norm.cts_ms > 0,
+                            cts_offset: norm.cts_ms as i32,
+                            data: norm.payload,
+                        });
+                    } else {
+                        let mut gop_buf = ctx.gop_samples.write().await;
+                        if !gop_buf.is_empty() {
+                            gop_buf.clear();
+                            gop_buf.shrink_to_fit();
                         }
                     }
-                    if gop_buf.is_empty() {
-                        ctx.gop_start_epoch_ms.store(now_ms, Ordering::Relaxed);
-                        ctx.gop_start_pts_ms.store(norm.dts_ms, Ordering::Relaxed);
-                    }
-                    gop_buf.push(Fmp4Sample {
-                        duration_ms: 33,
-                        is_keyframe: norm.is_keyframe,
-                        is_bframe: norm.cts_ms > 0,
-                        cts_offset: norm.cts_ms as i32,
-                        data: norm.payload,
-                    });
                 }
             }
             MediaFrame::Audio(a) => {
@@ -747,10 +787,21 @@ impl MediaPipeline {
                         }
                         ll.push_audio_frame(a.dts_ms as u64, &a.payload);
                     }
-                    ctx.gop_audio_samples.write().await.push(AudioSample {
-                        dts_ms: a.dts_ms as u64,
-                        data: a.payload.clone(),
-                    });
+                    if ctx.dvr.read().await.config.enabled {
+                        let mut aus = ctx.gop_audio_samples.write().await;
+                        if aus.len() < 1500 {
+                            aus.push(AudioSample {
+                                dts_ms: a.dts_ms as u64,
+                                data: a.payload.clone(),
+                            });
+                        }
+                    } else {
+                        let mut aus = ctx.gop_audio_samples.write().await;
+                        if !aus.is_empty() {
+                            aus.clear();
+                            aus.shrink_to_fit();
+                        }
+                    }
                     {
                         let mut ts = ctx.mpegts.write().await;
                         ts.set_audio_codec(a.codec);

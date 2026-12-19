@@ -52,15 +52,19 @@ impl BFrameNormalizer {
     }
 
     pub fn normalize(&mut self, frame: VideoFrameInfo) -> NormalizedVideoFrame {
-        // Handle 32-bit RTMP timestamp wrap-around monotonically
+        // Handle 32-bit RTMP timestamp wrap-around AND publisher reconnect / encoder DTS reset monotonically
         let raw_dts = frame.dts_ms as u64 + self.dts_wrap_offset;
         let dts_ms = if let Some(prev) = self.last_dts_ms {
-            if raw_dts + 0x8000_0000 < prev {
-                self.dts_wrap_offset += 0x1_0000_0000;
-                frame.dts_ms as u64 + self.dts_wrap_offset
-            } else if raw_dts < prev {
-                // Clamp minor non-monotonic jitter
-                prev
+            if raw_dts < prev {
+                if prev - raw_dts <= 2000 {
+                    // Clamp minor non-monotonic jitter (<= 2s)
+                    prev
+                } else {
+                    // Large backward jump (32-bit wrap or encoder reconnect/reset to 0):
+                    // rebase wrap_offset so monotonic DTS continues smoothly (+33ms) without freezing segmenters.
+                    self.dts_wrap_offset = (prev + 33).saturating_sub(frame.dts_ms as u64);
+                    prev + 33
+                }
             } else {
                 raw_dts
             }
