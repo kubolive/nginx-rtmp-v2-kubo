@@ -28,4 +28,4 @@ webpki-roots = "0.26"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
-libmimalloc-sys = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }

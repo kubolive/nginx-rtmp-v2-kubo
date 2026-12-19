@@ -45,11 +45,6 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
         }
     }
 
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 0);
-    }
-
     let threads = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(2, 4))
         .unwrap_or(2);
