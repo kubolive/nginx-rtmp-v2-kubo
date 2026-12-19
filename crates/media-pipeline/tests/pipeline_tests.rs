@@ -637,3 +637,44 @@ fn test_dvr_deterministic_master_secret_and_encryption() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_app_blocks_overrides_and_strict_allowlist() {
+    use media_pipeline::router::{AppConfig, AppsRegistryConfig, MediaPipeline};
+    use rtmp_protocol::StreamKey;
+
+    let dir = std::env::temp_dir().join("ngx_rtmp_rs_app_blocks_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let pipe = MediaPipeline::new(Some(dir.clone()));
+
+    pipe.update_apps_config(AppsRegistryConfig {
+        strict_allowlist: true,
+        apps: vec![AppConfig {
+            name: "api".to_string(),
+            dvr_enabled: Some(false),
+            drm_enabled: Some(true),
+            clearkey_enabled: None,
+            allow_publish_ips: vec!["127.0.0.1".to_string()],
+            publish_token: Some("sec123".to_string()),
+        }],
+    })
+    .await;
+
+    let unlisted = StreamKey::new("random", "cam1");
+    assert!(!pipe.is_publish_allowed(&unlisted, "127.0.0.1"));
+
+    let bad_ip = StreamKey::new("api", "cam1?token=sec123");
+    assert!(!pipe.is_publish_allowed(&bad_ip, "1.2.3.4"));
+
+    let bad_tok = StreamKey::new("api", "cam1?token=wrong");
+    assert!(!pipe.is_publish_allowed(&bad_tok, "127.0.0.1"));
+
+    let ok_key = StreamKey::new("api", "cam1?token=sec123");
+    assert!(pipe.is_publish_allowed(&ok_key, "127.0.0.1"));
+
+    let ctx = pipe.on_publish_start(&ok_key, 99);
+    assert!(!ctx.dvr.read().await.config.enabled);
+    assert!(ctx.llhls.read().await.drm.config.enabled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

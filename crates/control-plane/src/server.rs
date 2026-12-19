@@ -5,6 +5,7 @@ use media_pipeline::dash::{
     build_clearkey_license_json_multi, parse_kid_hex, render_mpd, serve_dash_init_for_kid,
     serve_dash_segment, DashManifestParams,
 };
+use media_pipeline::router::AppsRegistryConfig;
 use media_pipeline::drm::{DrmManager, KeyStorageMode, DVR_KEY_ID_FLAG};
 use media_pipeline::dvr::{
     parse_archive_segment_seq, parse_dvr_index_filename, parse_timeshift_filename, DvrConfig,
@@ -387,6 +388,20 @@ pub async fn handle_http_conn(
         return send_cors_response(&mut writer, &cors_hdr, "400 Bad Request", "text/plain", b"Invalid ACL JSON").await;
     }
 
+    if method == "GET" && path == "/api/v1/apps" {
+        let cfg = state.pipeline.apps_config.read().await.clone();
+        let json = serde_json::to_vec(&cfg).unwrap_or_default();
+        return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", &json).await;
+    }
+
+    if method == "POST" && path == "/api/v1/apps" {
+        if let Ok(cfg) = serde_json::from_slice::<AppsRegistryConfig>(&body) {
+            state.pipeline.update_apps_config(cfg).await;
+            return send_cors_response(&mut writer, &cors_hdr, "200 OK", "application/json", b"{\"ok\":true}").await;
+        }
+        return send_cors_response(&mut writer, &cors_hdr, "400 Bad Request", "text/plain", b"Invalid Apps JSON").await;
+    }
+
     if method == "GET" && path == "/api/v1/nginx/logs" {
         let tail = tail_file_lines(&state.nginx_cfg.error_log, 60)
             .unwrap_or_else(|| "[nginx-rtmp-rs] No local NGINX error.log found at configured path; engine running.".into());
@@ -740,8 +755,12 @@ pub async fn handle_http_conn(
     }
 
     // 5. Unified HLS / LL-HLS / MPEG-DASH: /{app}/{stream}/{file}, /{app}/{token}/{exp}/{stream}/{ext}, or legacy /hls|dash/...
+    let is_reserved_media_prefix = |segs: &[&str]| -> bool {
+        (segs[0] == "api" && segs.get(1).copied() == Some("v1"))
+            || matches!(segs[0], "hls" | "dash" | "dvr" | "timeshift" | "archive" | "keys" | "panel")
+    };
     let media_route = if raw_segs.len() == 5
-        && !matches!(raw_segs[0], "api" | "hls" | "dash" | "dvr" | "timeshift" | "archive" | "keys" | "panel")
+        && !is_reserved_media_prefix(&raw_segs)
         && raw_segs[2].parse::<u64>().is_ok()
     {
         let mapped = match raw_segs[4] {
@@ -755,7 +774,7 @@ pub async fn handle_http_conn(
     } else if raw_segs.len() == 4 && (raw_segs[0] == "hls" || raw_segs[0] == "dash") {
         Some((raw_segs[0] == "dash", raw_segs[1], raw_segs[2], raw_segs[3], qparams.get("token").map(|s| s.as_str()), qparams.get("exp").and_then(|s| s.parse::<u64>().ok())))
     } else if raw_segs.len() == 3
-        && !matches!(raw_segs[0], "api" | "hls" | "dash" | "dvr" | "timeshift" | "archive" | "keys" | "panel")
+        && !is_reserved_media_prefix(&raw_segs)
     {
         Some((false, raw_segs[0], raw_segs[1], raw_segs[2], qparams.get("token").map(|s| s.as_str()), qparams.get("exp").and_then(|s| s.parse::<u64>().ok())))
     } else {

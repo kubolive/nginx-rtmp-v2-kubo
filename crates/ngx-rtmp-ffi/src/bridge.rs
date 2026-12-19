@@ -147,6 +147,10 @@ async fn handle_rtmp_connection(
 ) -> std::io::Result<()> {
     use rtmp_protocol::SessionState;
 
+    let peer_ip = socket
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     let mut session = RtmpSession::new(session_id, engine.pipeline.publisher_registry.clone());
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -201,6 +205,9 @@ async fn handle_rtmp_connection(
                         .insert(old_session_id, key.full_path());
                 }
                 SessionAction::PublishStarted { session_id, key } => {
+                    if !engine.pipeline.is_publish_allowed(&key, &peer_ip) {
+                        break;
+                    }
                     engine.pipeline.on_publish_start(&key, session_id);
                 }
                 SessionAction::MediaReceived {

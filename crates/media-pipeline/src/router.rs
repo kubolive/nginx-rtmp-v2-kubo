@@ -171,6 +171,29 @@ impl Default for RtmpWatchdogConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub name: String,
+    #[serde(default)]
+    pub dvr_enabled: Option<bool>,
+    #[serde(default)]
+    pub drm_enabled: Option<bool>,
+    #[serde(default)]
+    pub clearkey_enabled: Option<bool>,
+    #[serde(default)]
+    pub allow_publish_ips: Vec<String>,
+    #[serde(default)]
+    pub publish_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AppsRegistryConfig {
+    #[serde(default)]
+    pub strict_allowlist: bool,
+    #[serde(default)]
+    pub apps: Vec<AppConfig>,
+}
+
 pub struct MediaPipeline {
     pub streams: DashMap<String, Arc<StreamContext>>,
     pub publisher_registry: PublisherRegistry,
@@ -185,6 +208,7 @@ pub struct MediaPipeline {
     pub rtmp_watchdog: RwLock<RtmpWatchdogConfig>,
     pub relay_config: RwLock<RelayConfig>,
     pub relay_statuses: DashMap<String, RelayStatusEntry>,
+    pub apps_config: RwLock<AppsRegistryConfig>,
 }
 
 impl Default for MediaPipeline {
@@ -220,6 +244,10 @@ impl MediaPipeline {
             .ok()
             .and_then(|s| serde_json::from_str::<RelayConfig>(&s).ok())
             .unwrap_or_default();
+        let loaded_apps = std::fs::read_to_string(data_dir.join("apps_config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<AppsRegistryConfig>(&s).ok())
+            .unwrap_or_default();
         Self {
             streams: DashMap::new(),
             publisher_registry: PublisherRegistry::new(),
@@ -234,6 +262,7 @@ impl MediaPipeline {
             rtmp_watchdog: RwLock::new(loaded_rtmp),
             relay_config: RwLock::new(loaded_relay),
             relay_statuses: DashMap::new(),
+            apps_config: RwLock::new(loaded_apps),
         }
     }
 
@@ -326,6 +355,67 @@ impl MediaPipeline {
             muxer.drm.config.sign_key_uri = sign_key_uri;
             muxer.drm.config.storage_mode = storage_mode;
         }
+    }
+
+    pub async fn update_apps_config(&self, mut cfg: AppsRegistryConfig) {
+        cfg.apps.retain(|a| !a.name.trim().is_empty());
+        for a in &mut cfg.apps {
+            a.name = a.name.trim().trim_matches('/').to_string();
+        }
+        {
+            let mut g = self.apps_config.write().await;
+            *g = cfg.clone();
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = std::fs::write(self.data_dir.join("apps_config.json"), json);
+        }
+        let def_drm = self.default_drm.read().await.clone();
+        let def_dvr = self.default_dvr.read().await.clone();
+        for entry in self.streams.iter() {
+            let ctx = entry.value();
+            let app_rule = cfg.apps.iter().find(|a| a.name == ctx.key.app);
+            let mut muxer = ctx.llhls.write().await;
+            muxer.drm.config.enabled = app_rule.and_then(|a| a.drm_enabled).unwrap_or(def_drm.enabled);
+            muxer.drm.config.clearkey_enabled = app_rule.and_then(|a| a.clearkey_enabled).unwrap_or(def_drm.clearkey_enabled);
+            drop(muxer);
+            let mut dvr = ctx.dvr.write().await;
+            dvr.config.enabled = app_rule.and_then(|a| a.dvr_enabled).unwrap_or(def_dvr.enabled);
+        }
+    }
+
+    /// Checks `AppsRegistryConfig` (strict allowlist, allowed publish IPs, and per-app publish token).
+    pub fn is_publish_allowed(&self, key: &StreamKey, peer_ip: &str) -> bool {
+        let cfg = match self.apps_config.try_read() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        let app_rule = cfg.apps.iter().find(|a| a.name == key.app);
+        if cfg.strict_allowlist && app_rule.is_none() {
+            return false;
+        }
+        if let Some(rule) = app_rule {
+            if !rule.allow_publish_ips.is_empty() {
+                let ip_ok = rule.allow_publish_ips.iter().any(|allowed| {
+                    let a = allowed.trim();
+                    !a.is_empty() && (peer_ip == a || peer_ip.starts_with(a))
+                });
+                if !ip_ok {
+                    return false;
+                }
+            }
+            if let Some(req_tok) = rule.publish_token.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let tok_ok = key
+                    .name
+                    .split_once('?')
+                    .map(|(_, qs)| qs.split('&').any(|kv| kv == format!("token={req_tok}")))
+                    .unwrap_or(false);
+                if !tok_ok {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub async fn update_dvr_config(&self, new_cfg: DvrConfig) {
@@ -443,8 +533,21 @@ impl MediaPipeline {
             return Arc::clone(&existing);
         }
 
-        let drm_cfg = self.default_drm.try_read().map(|g| g.clone()).unwrap_or_default();
-        let dvr_cfg = self.default_dvr.try_read().map(|g| g.clone()).unwrap_or_default();
+        let mut drm_cfg = self.default_drm.try_read().map(|g| g.clone()).unwrap_or_default();
+        let mut dvr_cfg = self.default_dvr.try_read().map(|g| g.clone()).unwrap_or_default();
+        if let Ok(apps) = self.apps_config.try_read() {
+            if let Some(rule) = apps.apps.iter().find(|a| a.name == key.app) {
+                if let Some(v) = rule.drm_enabled {
+                    drm_cfg.enabled = v;
+                }
+                if let Some(v) = rule.clearkey_enabled {
+                    drm_cfg.clearkey_enabled = v;
+                }
+                if let Some(v) = rule.dvr_enabled {
+                    dvr_cfg.enabled = v;
+                }
+            }
+        }
         let hls_cfg = self.default_hls.try_read().map(|g| g.clone()).unwrap_or_default();
         let ctx = Arc::new(StreamContext::new(
             key.clone(),

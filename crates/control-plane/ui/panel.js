@@ -509,6 +509,14 @@ body: JSON.stringify(body)
 showToast('DRM configuration applied');
 loadDrmConfig();
 }
+let _appsCfg={strict_allowlist:false,apps:[]};
+function _parseOptBool(v){return v==='true'?true:(v==='false'?false:null);}
+function _fmtOptBool(v){return v===true?'<span class="badge ok">ON</span>':(v===false?'<span class="badge">OFF</span>':'<span style="color:var(--muted)">Inherit</span>');}
+async function loadAppsConfig(){try{const res=await fetch('/api/v1/apps');if(!res.ok)return;_appsCfg=await res.json();document.getElementById('apps-strict').checked=!!_appsCfg.strict_allowlist;renderAppsTable();}catch(_){}}
+function renderAppsTable(){const tb=document.getElementById('apps-tbody');const list=_appsCfg.apps||[];if(!list.length){tb.innerHTML='<tr><td colspan="6" style="color:var(--muted);text-align:center;">All apps inherit global defaults</td></tr>';return;}tb.innerHTML=list.map((a,idx)=>`<tr><td><b>${escapeHtml(a.name)}</b></td><td>${_fmtOptBool(a.dvr_enabled)}</td><td>${_fmtOptBool(a.drm_enabled)}</td><td>${escapeHtml((a.allow_publish_ips||[]).join(', ')||'Any')}</td><td>${escapeHtml(a.publish_token||'-')}</td><td><button class="btn danger" style="padding:4px 8px;" onclick="deleteApp(${idx})"><i class="fa-solid fa-trash"></i></button></td></tr>`).join('');}
+async function saveAppsConfig(){_appsCfg.strict_allowlist=document.getElementById('apps-strict').checked;await fetch('/api/v1/apps',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(_appsCfg)});showToast('Application blocks saved');renderAppsTable();}
+async function addOrUpdateApp(){const name=document.getElementById('app-name').value.trim().replace(/^\/+|\/+$/g,'');if(!name)return showToast('Enter an app name');const ips=document.getElementById('app-ips').value.split(',').map(s=>s.trim()).filter(Boolean);const tok=document.getElementById('app-tok').value.trim()||null;const item={name,dvr_enabled:_parseOptBool(document.getElementById('app-dvr').value),drm_enabled:_parseOptBool(document.getElementById('app-drm').value),clearkey_enabled:null,allow_publish_ips:ips,publish_token:tok};const list=_appsCfg.apps||[];const idx=list.findIndex(x=>x.name===name);if(idx>=0)list[idx]=item;else list.push(item);_appsCfg.apps=list;await saveAppsConfig();}
+async function deleteApp(idx){_appsCfg.apps.splice(idx,1);await saveAppsConfig();}
 async function rotateDrmKey() {
 await fetch('/api/v1/drm/rotate', { method: 'POST' });
 document.getElementById('drm-status').textContent = 'DRM: KEY ROTATED';
@@ -593,6 +601,7 @@ loadCorsConfig();
 loadTokenConfig();
 loadRtmpConfig();
 loadAcl();
+loadAppsConfig();
 loadRelayConfig();
 loadRelayStatus();
 checkForUpdates(false);
