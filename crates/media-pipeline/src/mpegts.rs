@@ -260,18 +260,17 @@ impl MpegTsMuxer {
     fn finalize_segment(&mut self, now_ms: u64, drm: &mut DrmManager) -> TsSegment {
         let start = self.seg_start_ms.unwrap_or(now_ms);
         let dur_sec = now_ms.saturating_sub(start).max(200) as f64 / 1000.0;
-        let raw_ts = Bytes::copy_from_slice(&self.buf);
+        let key_id = drm.prepare_segment_key(self.current_msn);
+        let final_ts = if let Some(kid) = key_id {
+            drm.encrypt_segment(kid, &self.buf)
+                .unwrap_or_else(|_| Bytes::copy_from_slice(&self.buf))
+        } else {
+            Bytes::copy_from_slice(&self.buf)
+        };
         self.buf.clear();
         if self.buf.capacity() > 4 * 1024 * 1024 {
             self.buf = BytesMut::with_capacity(512 * 1024);
         }
-
-        let key_id = drm.prepare_segment_key(self.current_msn);
-        let final_ts = if let Some(kid) = key_id {
-            drm.encrypt_segment(kid, &raw_ts).unwrap_or(raw_ts)
-        } else {
-            raw_ts
-        };
 
         let filename = if self.time_based_naming {
             let now_ms = std::time::SystemTime::now()

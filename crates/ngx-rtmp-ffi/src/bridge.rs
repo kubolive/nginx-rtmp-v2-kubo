@@ -45,8 +45,13 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
         }
     }
 
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 0);
+    }
+
     let threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4))
+        .map(|n| (n.get() / 2).clamp(2, 4))
         .unwrap_or(2);
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -104,6 +109,7 @@ pub fn start_engine(cfg: EngineConfig) -> Result<Arc<EngineRuntime>, std::io::Er
                     pipe_gc.run_dvr_gc().await;
                     #[cfg(target_os = "linux")]
                     unsafe {
+                        libmimalloc_sys::mi_collect(true);
                         libc::malloc_trim(0);
                     }
                 }
